@@ -14,7 +14,8 @@ from django.contrib.admin.templatetags.admin_list import pagination
 from django.core.files.base import File as djangoFile
 from django.contrib.auth.models import User, AnonymousUser
 from django.core.signing import TimestampSigner
-from django.db.models import Q, Count, OuterRef, Subquery, Prefetch
+from django.db.models import Q, Count, OuterRef, Subquery, Prefetch, F, DateTimeField, ExpressionWrapper
+from django.db.models.functions import Coalesce
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.decorators import method_decorator
@@ -183,10 +184,14 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
 
         self.queryset = self.queryset.annotate(
             latest_last_access=Subquery(latest_last_access_subquery)
+        ).annotate(
+            expires_at=ExpressionWrapper(
+                Coalesce(F('latest_last_access'), F('created')) + F('expiry_duration'),
+                output_field=DateTimeField()
+            )
         )
 
-        ninety_days_ago = timezone.now() - timedelta(days=90)
-        query = Q(permanent=True) | Q(latest_last_access__isnull=True) | Q(latest_last_access__gte=ninety_days_ago)
+        query = Q(permanent=True) | Q(expires_at__gte=timezone.now())
         self.queryset = self.queryset.filter(query).prefetch_related(
             Prefetch('data_cite', queryset=DataCite.objects.select_related('curtain').order_by('-updated'), to_attr='prefetched_data_cite')
         )

@@ -10,7 +10,9 @@ from django.contrib.admin.sites import AdminSite
 from rest_framework.test import APIClient
 from rest_framework import status
 from unittest.mock import patch, MagicMock
-from curtain.models import ExtraProperties, SocialPlatform, UserPublicKey, Curtain, CurtainCollection, DataCite
+from datetime import timedelta
+from django.utils import timezone
+from curtain.models import ExtraProperties, SocialPlatform, UserPublicKey, Curtain, CurtainCollection, DataCite, LastAccess
 from curtain.admin import DataCiteAdmin
 from curtain.datacite_form import clean_datacite_form_data, DEFAULT_PUBLISHER, DEFAULT_TYPES
 from curtainbe import settings
@@ -400,3 +402,37 @@ class CleanDataCiteFormDataTest(TestCase):
             {"description": "text", "descriptionType": "Other"},
             {"description": "methods", "descriptionType": "Methods"},
         ])
+
+class CurtainExpiryVisibilityTest(TestCase):
+
+    def setUp(self):
+        self.client = APIClient()
+
+    def _create_curtain(self, expiry_days, last_access_days_ago, permanent=False):
+        curtain = Curtain.objects.create(
+            name="Expiry Session",
+            file=SimpleUploadedFile("expiry.txt", b"content"),
+            enable=True,
+            permanent=permanent,
+            expiry_duration=timedelta(days=expiry_days)
+        )
+        access = LastAccess.objects.create(curtain=curtain)
+        LastAccess.objects.filter(pk=access.pk).update(last_access=timezone.now() - timedelta(days=last_access_days_ago))
+        return curtain
+
+    def _get(self, curtain):
+        return self.client.get(reverse('curtain-detail', kwargs={'link_id': curtain.link_id}))
+
+    def test_six_month_session_visible_after_ninety_days(self):
+        curtain = self._create_curtain(expiry_days=180, last_access_days_ago=120)
+        self.assertFalse(curtain.is_expired)
+        self.assertEqual(self._get(curtain).status_code, status.HTTP_200_OK)
+
+    def test_three_month_session_hidden_after_expiry(self):
+        curtain = self._create_curtain(expiry_days=90, last_access_days_ago=120)
+        self.assertTrue(curtain.is_expired)
+        self.assertEqual(self._get(curtain).status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_permanent_session_always_visible(self):
+        curtain = self._create_curtain(expiry_days=90, last_access_days_ago=400, permanent=True)
+        self.assertEqual(self._get(curtain).status_code, status.HTTP_200_OK)
