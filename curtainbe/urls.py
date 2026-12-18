@@ -25,7 +25,7 @@ from curtain.view_sets import UserViewSet, KinaseLibraryViewSet, DataFilterListV
     CurtainCollectionViewSet
 from curtain.views import LogoutView, UserView, SitePropertiesView, ORCIDOAUTHView, KinaseLibraryProxyView, \
     DownloadStatsView, InteractomeAtlasProxyView, PrimitiveStatsTestView, CompareSessionView, StatsView, JobResultView, \
-    APIKeyView, DataCiteFileView, CustomTokenObtainPairView, DataCiteMediaView
+    APIKeyView, DataCiteFileView, CustomTokenObtainPairView, ThrottledTokenRefreshView, DataCiteMediaView
 from curtain.chunked_upload import CurtainChunkedUploadView
 from curtain.admin import admin_dashboard
 from django.contrib import admin
@@ -49,7 +49,7 @@ urlpatterns = [
     path('health/', health_check, name='health_check'),
     path('', include(router.urls)),
     path('token/', CustomTokenObtainPairView.as_view(), name='token_obtain_pair'),
-    path('token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
+    path('token/refresh/', ThrottledTokenRefreshView.as_view(), name='token_refresh'),
     path('api-auth/', include('rest_framework.urls', namespace='rest_framework')),
     path('logout/', LogoutView.as_view(), name='auth_logout'),
     path('user/', UserView.as_view(), name="user"),

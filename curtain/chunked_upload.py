@@ -19,7 +19,7 @@ from rest_framework.response import Response
 from curtain.encryption import apply_encryption_request
 from curtain.models import Curtain
 from curtain.serializers import CurtainSerializer
-from curtain.permissions import IsNonUserPostAllow
+from curtain.permissions import CanChunkedUploadCurtain
 from curtain.throttling import ChunkedUploadThrottle
 from rest_framework import permissions
 
@@ -154,8 +154,8 @@ class CurtainChunkedUpload(AbstractChunkedUpload):
             if os.path.exists(temp_path):
                 with open(temp_path, 'rb') as temp_file:
                     filename = self.filename or self.generate_filename()
-                    from django.core.files.base import ContentFile
-                    self.file.save(filename, ContentFile(temp_file.read()), save=False)
+                    from django.core.files import File as djangoFile
+                    self.file.save(filename, djangoFile(temp_file), save=False)
 
                 try:
                     os.remove(temp_path)
@@ -322,27 +322,39 @@ class CurtainChunkedUploadSerializer(ChunkedUploadSerializer):
 class CurtainChunkedUploadView(ChunkedUploadView):
     model = CurtainChunkedUpload
     serializer_class = CurtainChunkedUploadSerializer
-    permission_classes = [permissions.IsAdminUser | IsNonUserPostAllow]
+    permission_classes = [CanChunkedUploadCurtain]
     parser_classes = [MultiPartParser]
     throttle_classes = [ChunkedUploadThrottle]
 
     def get_queryset(self):
         """
-        Override to handle anonymous users.
+        Override to handle anonymous users safely.
 
-        For authenticated users, filter by user as normal.
-        For anonymous users, filter by user__isnull=True to find
-        uploads created without a user.
+        For authenticated users, filter by user as normal (staff sees all).
+        For anonymous users, only allow lookups when anonymous posting is enabled
+        and a specific upload pk is targeted (preventing anonymous listing).
         """
-        if isinstance(self.request.user, AnonymousUser):
+        if isinstance(self.request.user, AnonymousUser) or not self.request.user.is_authenticated:
+            if not settings.CURTAIN_ALLOW_NON_USER_POST or 'pk' not in self.kwargs:
+                return self.model.objects.none()
             return self.model.objects.filter(user__isnull=True)
+        if self.request.user.is_staff:
+            return self.model.objects.all()
         return self.model.objects.filter(user=self.request.user)
 
     def on_completion(self, uploaded_file, request):
         try:
+            is_valid, validation_error = uploaded_file.validate_upload()
+            if not is_valid:
+                uploaded_file.delete()
+                return Response(
+                    data={"error": validation_error},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
             curtain_id = request.data.get("curtain_id")
             link_id = request.data.get("link_id")
-            is_update = curtain_id or link_id
+            is_update = bool(curtain_id or link_id)
 
             if is_update:
                 if curtain_id:
@@ -356,19 +368,24 @@ class CurtainChunkedUploadView(ChunkedUploadView):
                         status=status.HTTP_404_NOT_FOUND
                     )
 
-                if type(request.user) == AnonymousUser or request.user not in c.owners.all():
+                is_allowed_owner = (
+                    request.user
+                    and request.user.is_authenticated
+                    and (request.user.is_staff or request.user in c.owners.all())
+                )
+                if not is_allowed_owner:
                     return Response(
                         data={"error": "You do not have permission to update this curtain"},
                         status=status.HTTP_403_FORBIDDEN
                     )
             else:
-                c = Curtain()
+                c = Curtain(permanent=False)
 
             name = request.data.get("name", "" if not is_update else c.name)
             description = request.data.get("description", "" if not is_update else c.description)
-            enable = request.data.get("enable", "True" if not is_update else str(c.enable)) == "True"
+            enable = str(request.data.get("enable", "True" if not is_update else str(c.enable))) == "True"
             curtain_type = request.data.get("curtain_type", "TP" if not is_update else c.curtain_type)
-            permanent = request.data.get("permanent", "True" if not is_update else str(c.permanent)) == "True"
+            permanent = str(request.data.get("permanent", "False" if not is_update else str(c.permanent))) == "True"
             expiry_duration = request.data.get("expiry_duration")
 
             if permanent and not settings.CURTAIN_ALLOW_USER_SET_PERMANENT and not request.user.is_staff:
@@ -384,20 +401,15 @@ class CurtainChunkedUploadView(ChunkedUploadView):
             c.permanent = permanent
             encryption_factors = apply_encryption_request(request.data, c)
 
-            if uploaded_file._is_remote_storage():
-                temp_path = uploaded_file._get_temp_path()
-                if os.path.exists(temp_path):
-                    with open(temp_path, 'rb') as f:
-                        c.file.save(str(c.link_id) + ".json", ContentFile(f.read()))
-            elif uploaded_file.file:
-                from django.core.files import File as djangoFile
-                uploaded_file.file.open(mode='rb')
-                c.file.save(str(c.link_id) + ".json", djangoFile(uploaded_file.file))
-                uploaded_file.file.close()
-
             if expiry_duration:
                 from datetime import timedelta
-                expiry_months = int(expiry_duration)
+                try:
+                    expiry_months = int(expiry_duration)
+                except (TypeError, ValueError):
+                    return Response(
+                        data={"error": "expiry_duration must be an integer"},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
                 if expiry_months not in [3, 6]:
                     if not request.user.is_staff:
                         return Response(
@@ -406,6 +418,19 @@ class CurtainChunkedUploadView(ChunkedUploadView):
                         )
                 c.expiry_duration = timedelta(days=expiry_months * 30)
 
+            from django.core.files import File as djangoFile
+            if uploaded_file._is_remote_storage():
+                temp_path = uploaded_file._get_temp_path()
+                if os.path.exists(temp_path):
+                    with open(temp_path, 'rb') as f:
+                        c.file.save(str(c.link_id) + ".json", djangoFile(f))
+            elif uploaded_file.file:
+                uploaded_file.file.open(mode='rb')
+                try:
+                    c.file.save(str(c.link_id) + ".json", djangoFile(uploaded_file.file))
+                finally:
+                    uploaded_file.file.close()
+
             c.save()
 
             if encryption_factors is not None:
@@ -413,17 +438,18 @@ class CurtainChunkedUploadView(ChunkedUploadView):
                 encryption_factors.save()
 
             if not is_update:
-                if type(request.user) != AnonymousUser:
+                if request.user and not isinstance(request.user, AnonymousUser) and request.user.is_authenticated:
                     c.owners.add(request.user)
-
-                    if settings.CURTAIN_DEFAULT_USER_LINK_LIMIT != 0:
-                        total_count = request.user.curtain.count()
-                        request.user.extraproperties.curtain_link_limit_exceed = (
-                            total_count >= settings.CURTAIN_DEFAULT_USER_LINK_LIMIT
-                        )
-                    else:
-                        request.user.extraproperties.curtain_link_limit_exceed = False
-                    request.user.extraproperties.save()
+                    extra = getattr(request.user, "extraproperties", None)
+                    if extra is not None:
+                        if settings.CURTAIN_DEFAULT_USER_LINK_LIMIT != 0:
+                            total_count = request.user.curtain.count()
+                            extra.curtain_link_limit_exceed = (
+                                total_count >= settings.CURTAIN_DEFAULT_USER_LINK_LIMIT
+                            )
+                        else:
+                            extra.curtain_link_limit_exceed = False
+                        extra.save()
 
             curtain_json = CurtainSerializer(c, many=False, context={"request": request})
 
@@ -435,11 +461,11 @@ class CurtainChunkedUploadView(ChunkedUploadView):
             }
             return Response(result, status=status.HTTP_200_OK)
 
-        except Exception as e:
+        except Exception:
             import logging
             logger = logging.getLogger(__name__)
-            logger.error(f"Failed to create curtain from chunked upload: {str(e)}")
+            logger.exception("Failed to create curtain from chunked upload")
             result = {
-                "error": f"File uploaded but curtain creation failed: {str(e)}"
+                "error": "File uploaded but curtain creation failed."
             }
             return Response(result, status=status.HTTP_400_BAD_REQUEST)

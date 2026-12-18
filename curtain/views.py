@@ -1,11 +1,15 @@
 import json
+import logging
+import os
 import re
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
 
 import django_rq
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
+from django.contrib.auth.models import update_last_login
 from django.db.models import Count
 from django.db.models.functions import TruncDay, TruncWeek
 from django.http import FileResponse, Http404
@@ -13,9 +17,10 @@ from rest_framework import status, serializers
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken, AccessToken
-from rest_framework_simplejwt.views import TokenObtainPairView
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework.response import Response
+from rq.exceptions import NoSuchJobError
 from rq.job import Job
 from scipy.stats import ttest_ind
 
@@ -23,11 +28,37 @@ from django.contrib.auth.base_user import BaseUserManager
 from django.utils.crypto import get_random_string
 from curtain.models import User, ExtraProperties, SocialPlatform, Curtain, UserAPIKey, DataCite
 from curtain.storage import DataCiteLocalStorage
+from curtain.throttling import AuthThrottle, CreateThrottle, SustainedRateThrottle
 from curtainbe import settings
 import requests
 from request.models import Request
 from curtain.worker_tasks import compare_session
 import kinase_library as kl
+
+logger = logging.getLogger(__name__)
+
+INTERACTOME_ATLAS_ALLOWED_HOSTS = frozenset({"interactome-atlas.org", "www.interactome-atlas.org"})
+
+
+def _sanitize_disposition_filename(filename: str) -> str:
+    base = os.path.basename(filename or "download.json")
+    return re.sub(r'["\\\r\n]', "_", base)
+
+
+def _is_allowed_orcid_redirect_uri(redirect_uri: str) -> bool:
+    if not isinstance(redirect_uri, str) or not redirect_uri:
+        return False
+    parsed = urlparse(redirect_uri)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    if os.environ.get("WORKING_ENV", "").upper() != "PRODUCTION":
+        return True
+    allowed_origins = set(getattr(settings, "CORS_ALLOWED_ORIGINS", []) or getattr(settings, "CORS_ORIGIN_WHITELIST", []))
+    extra_allowed = [u.strip() for u in os.environ.get("ORCID_ALLOWED_REDIRECT_ORIGINS", "").split(",") if u.strip()]
+    allowed_origins.update(extra_allowed)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    return origin in allowed_origins
+
 
 class LogoutView(APIView):
     """
@@ -41,10 +72,11 @@ class LogoutView(APIView):
         try:
             refresh_token = request.data["refresh_token"]
             token = RefreshToken(refresh_token)
+            if str(token.get("user_id")) != str(request.user.id):
+                return Response(status=status.HTTP_403_FORBIDDEN)
             token.blacklist()
             return Response(status=status.HTTP_205_RESET_CONTENT)
-        except Exception as e:
-            print(e)
+        except Exception:
             return Response(status=status.HTTP_400_BAD_REQUEST)
 
 # View to get user information
@@ -56,39 +88,25 @@ class UserView(APIView):
     # only access this view if user is authenticated
 
     def post(self, request, *args, **kwargs):
-        # get user information and return it as json
-        # if user is staff, return is_staff = true
-        if 'HTTP_AUTHORIZATION' in request.META:
-            authorization = request.META['HTTP_AUTHORIZATION'].replace("Bearer ", "")
-            # get user from access token
-            access_token = AccessToken(authorization)
-            user = User.objects.filter(pk=access_token["user_id"]).first()
-            extra = ExtraProperties.objects.filter(user=user).first()
-            # create extra properties if they don't exist
-            if not extra:
-                extra = ExtraProperties(user=user)
-                extra.save()
-            # create user json
-            user_json = {
-                    "username": user.username,
-                    "id": user.id,
-                    "total_curtain": user.curtain.count()
-                }
-            if user.is_staff:
-                user_json["is_staff"] = True
-            else:
-                user_json["is_staff"] = False
-            if settings.CURTAIN_ALLOW_NON_STAFF_DELETE:
-                user_json["can_delete"] = True
-            else:
-                user_json["can_delete"] = user_json["is_staff"]
-            user_json["curtain_link_limit"] = user.extraproperties.curtain_link_limits
-            user_json["curtain_link_limit_exceed"] = user.extraproperties.curtain_link_limit_exceed
-            # return user json
-            if user:
-                return Response(user_json)
-        # if user is not authenticated, return 404
-        return Response(status=status.HTTP_404_NOT_FOUND)
+        user = request.user
+        if not user or not user.is_authenticated:
+            return Response(status=status.HTTP_401_UNAUTHORIZED)
+
+        extra = ExtraProperties.objects.filter(user=user).first()
+        if not extra:
+            extra = ExtraProperties(user=user)
+            extra.save()
+
+        user_json = {
+            "username": user.username,
+            "id": user.id,
+            "total_curtain": user.curtain.count(),
+            "is_staff": bool(user.is_staff),
+            "can_delete": True if settings.CURTAIN_ALLOW_NON_STAFF_DELETE else bool(user.is_staff),
+            "curtain_link_limit": extra.curtain_link_limits,
+            "curtain_link_limit_exceed": extra.curtain_link_limit_exceed,
+        }
+        return Response(user_json)
 
 # View for handling ORCID OAuth
 class ORCIDOAUTHView(APIView):
@@ -97,33 +115,44 @@ class ORCIDOAUTHView(APIView):
     It exchanges an authorization code for an access token and creates or logs in a user.
     """
     permission_classes = (AllowAny,)
-    # user can post to this view without being authenticated
-    # this view will handle the OAuth process
+    throttle_classes = [AuthThrottle]
 
     def post(self, request):
-        print(self.request.data)
-        # check if the request contains the auth_token and redirect_uri
-        if "auth_token" in self.request.data and "redirect_uri" in self.request.data:
+        auth_token = self.request.data.get("auth_token")
+        redirect_uri = self.request.data.get("redirect_uri")
+        if auth_token and redirect_uri:
+            if not _is_allowed_orcid_redirect_uri(redirect_uri):
+                return Response(data={"error": "Invalid redirect_uri"}, status=status.HTTP_400_BAD_REQUEST)
+
             payload = {
                 "client_id": settings.ORCID["client_id"],
                 "client_secret": settings.ORCID["secret"],
                 "grant_type": "authorization_code",
-                "code": self.request.data["auth_token"],
-                "redirect_uri": self.request.data["redirect_uri"]
+                "code": auth_token,
+                "redirect_uri": redirect_uri
             }
             headers = {
                 "Accept": "application/json",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
-            # post the request to the ORCID API to get the user data
-            response = requests.post("https://orcid.org/oauth/token", payload, headers=headers)
-            data = json.loads(response.content.decode())
-            # check if the user has already been created from the ORCID ID
             try:
-                # get the user from the ORCID ID
-                user = User.objects.filter(username=data["orcid"]).first()
+                response = requests.post("https://orcid.org/oauth/token", payload, headers=headers, timeout=15)
+                data = response.json()
+            except (requests.exceptions.RequestException, ValueError):
+                logger.warning("ORCID token exchange failed")
+                return Response(status=status.HTTP_502_BAD_GATEWAY)
+
+            orcid_id = data.get("orcid")
+            if not orcid_id:
+                return Response(status=status.HTTP_400_BAD_REQUEST)
+
+            try:
+                user = User.objects.filter(username=orcid_id).first()
 
                 if user:
+                    if not user.is_active:
+                        return Response(data={"error": "Account is disabled."}, status=status.HTTP_403_FORBIDDEN)
+
                     social = SocialPlatform.objects.filter(name="ORCID").first()
 
                     if not hasattr(user, 'extraproperties'):
@@ -135,44 +164,31 @@ class ORCIDOAUTHView(APIView):
                         if user.extraproperties.social_platform != social:
                             user.extraproperties.social_platform = social
                             user.extraproperties.save()
-                    remember_me = self.request.data.get("remember_me", False)
-                    refresh_token = RefreshToken.for_user(user)
-
-                    if remember_me:
-                        refresh_token.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS))
-                        access_token = refresh_token.access_token
-                        access_token.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS))
-                    else:
-                        access_token = refresh_token.access_token
-
-                    return Response(data={"refresh": str(refresh_token), "access": str(access_token)})
                 else:
-                    user = User.objects.create_user(username=data["orcid"],
+                    user = User.objects.create_user(username=orcid_id,
                                                     password=get_random_string(50))
+                    user.set_unusable_password()
                     user.save()
                     ex = ExtraProperties(user=user)
                     ex.save()
-                    social, created = SocialPlatform.objects.get_or_create(name="ORCID")
+                    social, _ = SocialPlatform.objects.get_or_create(name="ORCID")
                     ex.social_platform = social
                     ex.save()
-                    remember_me = self.request.data.get("remember_me", False)
-                    refresh_token = RefreshToken.for_user(user)
 
-                    if remember_me:
-                        refresh_token.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS))
-                        access_token = refresh_token.access_token
-                        access_token.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS))
-                    else:
-                        access_token = refresh_token.access_token
+                update_last_login(None, user)
+                remember_me = bool(self.request.data.get("remember_me", False))
+                refresh_token = RefreshToken.for_user(user)
 
-                    return Response(data={"refresh": str(refresh_token), "access": str(access_token)})
-            except Exception as e:
-                import traceback
-                print("ORCID Login Error:")
-                print(e)
-                traceback.print_exc()
-                if 'data' in locals():
-                    print("ORCID Data:", data)
+                if remember_me:
+                    refresh_token.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS))
+                    access_token = refresh_token.access_token
+                    access_token.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS))
+                else:
+                    access_token = refresh_token.access_token
+
+                return Response(data={"refresh": str(refresh_token), "access": str(access_token)})
+            except Exception:
+                logger.exception("ORCID login processing failed")
                 return Response(status=status.HTTP_400_BAD_REQUEST)
         return Response(status=status.HTTP_400_BAD_REQUEST)
 
@@ -187,7 +203,6 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         remember_me = attrs.pop('remember_me', False)
 
         if remember_me:
-            from rest_framework_simplejwt.settings import api_settings
             from rest_framework.exceptions import AuthenticationFailed
             from django.contrib.auth import authenticate
 
@@ -201,6 +216,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
             if self.user is None or not self.user.is_active:
                 raise AuthenticationFailed('No active account found with the given credentials')
 
+            update_last_login(None, self.user)
             refresh = RefreshToken.for_user(self.user)
             refresh.set_exp(lifetime=timedelta(days=settings.JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS))
             access = refresh.access_token
@@ -219,6 +235,14 @@ class CustomTokenObtainPairView(TokenObtainPairView):
     Custom token view that supports 'remember_me' parameter.
     """
     serializer_class = CustomTokenObtainPairSerializer
+    throttle_classes = [AuthThrottle]
+
+
+class ThrottledTokenRefreshView(TokenRefreshView):
+    """
+    Token refresh view protected with AuthThrottle.
+    """
+    throttle_classes = [AuthThrottle]
 
 
 # Get general site properties
@@ -333,43 +357,57 @@ class StatsView(APIView):
 
 class InteractomeAtlasProxyView(APIView):
     """
-    A proxy view to the Interactome Atlas API.
+    A proxy view strictly restricted to the Interactome Atlas API.
     """
     permission_classes = (AllowAny,)
 
     def post(self, request, format=None):
         link = request.data.get("link")
-        if not link:
+        if not link or not isinstance(link, str):
             return Response(
                 data={"error": "Missing 'link' parameter"},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        parsed = urlparse(link.strip())
+        hostname = (parsed.hostname or "").lower()
+        if (
+            parsed.scheme.lower() not in ("http", "https")
+            or hostname not in INTERACTOME_ATLAS_ALLOWED_HOSTS
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in (None, 80, 443)
+        ):
+            return Response(
+                data={"error": "URL host is not permitted"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        safe_url = f"https://interactome-atlas.org{parsed.path or '/'}"
+        if parsed.query:
+            safe_url = f"{safe_url}?{parsed.query}"
+
         try:
-            url = link.replace("http://", "https://").replace("www.interactome-atlas.org", "interactome-atlas.org")
-            res = requests.get(url, timeout=30)
+            res = requests.get(safe_url, timeout=15, allow_redirects=False)
             res.raise_for_status()
 
-            content_type = res.headers.get('Content-Type', '')
-            if 'application/json' in content_type:
+            try:
                 return Response(data=res.json())
-            else:
-                try:
-                    return Response(data=res.json())
-                except requests.exceptions.JSONDecodeError:
-                    return Response(
-                        data={"error": "External API returned non-JSON response", "content_type": content_type},
-                        status=status.HTTP_502_BAD_GATEWAY
-                    )
+            except ValueError:
+                return Response(
+                    data={"error": "External API returned non-JSON response"},
+                    status=status.HTTP_502_BAD_GATEWAY
+                )
 
         except requests.exceptions.Timeout:
             return Response(
                 data={"error": "Request to external API timed out"},
                 status=status.HTTP_504_GATEWAY_TIMEOUT
             )
-        except requests.exceptions.RequestException as e:
+        except requests.exceptions.RequestException:
+            logger.warning("Failed to reach Interactome Atlas API")
             return Response(
-                data={"error": f"Failed to reach external API: {str(e)}"},
+                data={"error": "Failed to reach external API"},
                 status=status.HTTP_502_BAD_GATEWAY
             )
 
@@ -396,13 +434,20 @@ class CompareSessionView(APIView):
     It uses Django Channels to send real-time feedback to the client.
     """
     permission_classes = (AllowAny,)
+    throttle_classes = [CreateThrottle, SustainedRateThrottle]
 
     def post(self, request, format=None):
-        id_list = request.data["idList"]
-        study_list = request.data["studyList"]
-        match_type = request.data["matchType"]
+        id_list = request.data.get("idList")
+        study_list = request.data.get("studyList")
+        match_type = request.data.get("matchType")
+        session_id = request.data.get("sessionId")
+        if not isinstance(id_list, list) or not isinstance(study_list, list) or not match_type or not session_id:
+            return Response(data={"error": "Invalid request payload"}, status=status.HTTP_400_BAD_REQUEST)
+        if not isinstance(session_id, str) or not re.fullmatch(r"\w{1,128}", session_id):
+            return Response(data={"error": "Invalid sessionId"}, status=status.HTTP_400_BAD_REQUEST)
+
         channel_layer = get_channel_layer()
-        async_to_sync(channel_layer.group_send)(request.data["sessionId"], {
+        async_to_sync(channel_layer.group_send)(session_id, {
             'type': 'job_message',
             'message': {
                 'message': "Started operation",
@@ -412,18 +457,25 @@ class CompareSessionView(APIView):
             }
         })
         to_be_processed_list = []
+        has_private = False
         curtain_list = Curtain.objects.filter(link_id__in=id_list)
         for item in curtain_list:
             owners = item.owners.all()
             if len(owners) > 0:
                 if not item.enable:
-                    if request.user and request.user.is_authenticated and request.user in owners and request.user:
+                    if request.user and request.user.is_authenticated and (request.user.is_staff or request.user in owners):
                         to_be_processed_list.append(item.link_id)
+                        has_private = True
                 else:
                     to_be_processed_list.append(item.link_id)
             else:
-                to_be_processed_list.append(item.link_id)
-        job = compare_session.delay(to_be_processed_list, study_list, match_type, request.data["sessionId"])
+                if item.enable:
+                    to_be_processed_list.append(item.link_id)
+        job = compare_session.delay(to_be_processed_list, study_list, match_type, session_id)
+        if has_private and request.user and request.user.is_authenticated:
+            job.meta["has_private"] = True
+            job.meta["user_id"] = request.user.id
+            job.save_meta()
         return Response(data={"job_id": job.id})
 
 
@@ -432,11 +484,21 @@ class JobResultView(APIView):
     A view to check the status and result of a background job.
     """
     permission_classes = (AllowAny,)
+
     def get(self, request, job_id):
         connection = django_rq.get_connection()
-        task = Job.fetch(job_id, connection=connection)
+        try:
+            task = Job.fetch(job_id, connection=connection)
+        except NoSuchJobError:
+            return Response(status=status.HTTP_404_NOT_FOUND)
 
         if task:
+            meta = getattr(task, "meta", None) or {}
+            if meta.get("has_private"):
+                owner_id = meta.get("user_id")
+                if not (request.user and request.user.is_authenticated and (request.user.is_staff or request.user.id == owner_id)):
+                    return Response(status=status.HTTP_403_FORBIDDEN)
+
             job_status = task.get_status()
             if job_status == 'finished':
                 return Response(data=task.result)
@@ -475,7 +537,8 @@ class APIKeyView(APIView):
 
 class DataCiteFileView(APIView):
     """
-    Public view for serving DataCite local files without authentication.
+    Public view for serving published DataCite local files without authentication.
+    Unpublished (draft/pending/rejected) files are restricted to the owner or staff.
     """
     permission_classes = [AllowAny]
 
@@ -485,8 +548,14 @@ class DataCiteFileView(APIView):
             if not datacite.local_file:
                 raise Http404("File not found")
 
+            if datacite.status != "published":
+                user = request.user
+                if not (user and user.is_authenticated and (user.is_staff or datacite.user_id == user.id)):
+                    raise Http404("File not found")
+
             response = FileResponse(datacite.local_file.open('rb'))
-            response['Content-Disposition'] = f'inline; filename="{datacite.local_file.name.split("/")[-1]}"'
+            safe_name = _sanitize_disposition_filename(datacite.local_file.name)
+            response['Content-Disposition'] = f'inline; filename="{safe_name}"'
             return response
         except DataCite.DoesNotExist:
             raise Http404("DataCite not found")
@@ -494,11 +563,36 @@ class DataCiteFileView(APIView):
 
 class DataCiteMediaView(APIView):
     """
-    Public view for serving DataCite metadata and alternative session files.
+    Public view for serving published DataCite metadata and alternative session files.
+    Unpublished collection/session files are restricted to the owning user or staff.
     """
     permission_classes = [AllowAny]
 
+    def _is_authorized_for_filepath(self, request, filepath: str) -> bool:
+        user = request.user
+        if user and user.is_authenticated and user.is_staff:
+            return True
+
+        normalized = filepath.lstrip("/")
+        collection_match = re.match(r"^(?:datacite_files/)?collection_(\d+)_", normalized)
+        if collection_match:
+            collection_id = int(collection_match.group(1))
+            if DataCite.objects.filter(collection_id=collection_id, status="published").exists():
+                return True
+            if user and user.is_authenticated:
+                return DataCite.objects.filter(collection_id=collection_id, user=user).exists()
+            return False
+
+        if DataCite.objects.filter(local_file=normalized, status="published").exists():
+            return True
+        if user and user.is_authenticated:
+            return DataCite.objects.filter(local_file=normalized, user=user).exists()
+        return False
+
     def get(self, request, filepath):
+        if not self._is_authorized_for_filepath(request, filepath):
+            raise Http404("File not found")
+
         storage = DataCiteLocalStorage()
         if not storage.exists(filepath):
             raise Http404("File not found")
@@ -506,8 +600,9 @@ class DataCiteMediaView(APIView):
         try:
             f = storage.open(filepath, 'rb')
             response = FileResponse(f, content_type='application/json')
-            response['Content-Disposition'] = f'inline; filename="{filepath.split("/")[-1]}"'
+            safe_name = _sanitize_disposition_filename(filepath)
+            response['Content-Disposition'] = f'inline; filename="{safe_name}"'
             return response
-        except Exception as e:
-            raise Http404(f"File could not be opened: {e}")
+        except Exception:
+            raise Http404("File not found")
 

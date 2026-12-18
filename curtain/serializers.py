@@ -27,6 +27,7 @@ class UserSerializer(FlexFieldsModelSerializer):
     class Meta:
         model = User
         fields = ["id", "username", "is_staff", "is_authenticated", "project", "curtain", "can_delete"]
+        read_only_fields = ["id", "is_staff", "is_authenticated", "project", "curtain", "can_delete"]
         expandable_fields = dict(
             project=("celsus.serializers.ProjectSerializer",
                             dict(many=True, read_only=True)),
@@ -192,7 +193,7 @@ class PermanentLinkRequestSerializer(serializers.ModelSerializer):
                   "requested_expiry_months", "status", "reason", "requested_at", "reviewed_at", "reviewed_by",
                   "reviewed_by_username", "admin_notes"]
         read_only_fields = ["id", "requested_by", "requested_at", "reviewed_at", "reviewed_by", "curtain_link_id",
-                            "requested_by_username", "reviewed_by_username"]
+                            "requested_by_username", "reviewed_by_username", "status", "admin_notes"]
 
 
 class CurtainCollectionSerializer(serializers.ModelSerializer):
@@ -200,47 +201,49 @@ class CurtainCollectionSerializer(serializers.ModelSerializer):
     Serializer for CurtainCollection model.
     """
     owner_username = serializers.SerializerMethodField()
+    curtains = serializers.SerializerMethodField()
     curtain_count = serializers.SerializerMethodField()
     accessible_curtains = serializers.SerializerMethodField()
+
+    def _get_visible_curtains(self, collection):
+        request = self.context.get('request')
+        user = request.user if request and request.user.is_authenticated else None
+        visible = []
+        for curtain in collection.curtains.all():
+            if curtain.enable or (user and (user.is_staff or curtain.owners.filter(id=user.id).exists())):
+                visible.append(curtain)
+        return visible
 
     def get_owner_username(self, collection):
         return collection.owner.username
 
+    def get_curtains(self, collection):
+        return [c.id for c in self._get_visible_curtains(collection)]
+
     def get_curtain_count(self, collection):
-        return collection.curtains.count()
+        return len(self._get_visible_curtains(collection))
 
     def get_accessible_curtains(self, collection):
         request = self.context.get('request')
-        user = request.user if request and request.user.is_authenticated else None
         curtain_type = request.query_params.get('curtain_type') if request else None
 
         accessible = []
-        for curtain in collection.curtains.all():
+        for curtain in self._get_visible_curtains(collection):
             if curtain_type and curtain.curtain_type != curtain_type:
                 continue
 
-            if curtain.enable:
-                accessible.append({
-                    "id": curtain.id,
-                    "link_id": curtain.link_id,
-                    "name": curtain.name,
-                    "description": curtain.description,
-                    "created": curtain.created,
-                    "curtain_type": curtain.curtain_type,
-                })
-            elif user and (curtain.owners.filter(id=user.id).exists() or user.is_staff):
-                accessible.append({
-                    "id": curtain.id,
-                    "link_id": curtain.link_id,
-                    "name": curtain.name,
-                    "description": curtain.description,
-                    "created": curtain.created,
-                    "curtain_type": curtain.curtain_type,
-                })
+            accessible.append({
+                "id": curtain.id,
+                "link_id": curtain.link_id,
+                "name": curtain.name,
+                "description": curtain.description,
+                "created": curtain.created,
+                "curtain_type": curtain.curtain_type,
+            })
         return accessible
 
     class Meta:
         model = CurtainCollection
         fields = ["id", "created", "updated", "name", "description", "enable", "owner", "owner_username",
                   "curtains", "curtain_count", "accessible_curtains"]
-        read_only_fields = ["id", "created", "updated", "owner", "owner_username", "curtain_count", "accessible_curtains"]
+        read_only_fields = ["id", "created", "updated", "owner", "owner_username", "curtains", "curtain_count", "accessible_curtains"]

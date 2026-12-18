@@ -43,7 +43,7 @@ def compare_session(id_list, study_list, match_type, session_id):
             'type': 'job_message',
             'message': message_template
         })
-        data = req.get(i.file.url).json()
+        data = req.get(i.file.url, timeout=30).json()
         differential_form = data["differentialForm"]
         raw_form_map[i.link_id] = data["rawForm"]
         if "sampleMap" in data["settings"]:

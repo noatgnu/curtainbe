@@ -21,12 +21,18 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/4.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-b1h!t91!w^5#4k8k4a8%*&kk8%s#5kxc)t=d7=hwnv1cqwg0se'
+WORKING_ENV = os.environ.get("WORKING_ENV", "").upper()
+
+SECRET_KEY = os.environ.get("SECRET_KEY", "django-insecure-local-dev-only-change-me")
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.environ.get("DEBUG", "False") == "True"
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = [
+    h.strip()
+    for h in os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
+    if h.strip()
+]
 
 
 # Application definition
@@ -56,7 +62,6 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
-    'django.middleware.gzip.GZipMiddleware',
     'django.middleware.security.SecurityMiddleware',
     "whitenoise.middleware.WhiteNoiseMiddleware",
     'django.contrib.sessions.middleware.SessionMiddleware',
@@ -156,7 +161,6 @@ REST_FRAMEWORK = {
         'django_filters.rest_framework.DjangoFilterBackend'
     ],
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.BasicAuthentication',
         'rest_framework.authentication.SessionAuthentication',
         'curtain.authentication.APIKeyAuthentication',
         'rest_framework_simplejwt.authentication.JWTAuthentication',
@@ -166,33 +170,32 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.LimitOffsetPagination',
     'PAGE_SIZE': 20,
+    'NUM_PROXIES': int(os.environ.get("DJANGO_NUM_PROXIES", "1")),
     'DEFAULT_THROTTLE_CLASSES': [
         'rest_framework.throttling.AnonRateThrottle',
         'rest_framework.throttling.UserRateThrottle',
     ],
     'DEFAULT_THROTTLE_RATES': {
-        'anon': '5000/hour',
+        'anon': '1000/hour',
         'user': '10000/hour',
         'burst': '1000/minute',
         'sustained': '100000/day',
         'upload': '500/hour',
         'chunked_upload': '5000/hour',
         'create': '1000/hour',
-        'auth': '100/minute',
+        'auth': '20/minute',
     }
 }
 
 
 
 # Django CORS Headers
-CORS_ORIGIN_ALLOW_ALL = False
-CORS_ALLOW_CREDENTIALS = True
-CORS_ORIGIN_WHITELIST = [
+CORS_ALLOW_ALL_ORIGINS = False
+CORS_ALLOW_CREDENTIALS = os.environ.get("CORS_ALLOW_CREDENTIALS", "False") == "True"
+CORS_ALLOWED_ORIGINS = [
     "http://localhost:4200",
 ]
-CORS_EXPOSED_HEADERS = [
-    "Set-Cookie"
-]
+CORS_EXPOSED_HEADERS = []
 CORS_ALLOW_HEADERS = [
     "accept",
     "accept-encoding",
@@ -203,7 +206,9 @@ CORS_ALLOW_HEADERS = [
     "origin",
     "user-agent",
     "withCredentials",
-    "HTTP_X_API_KEY"
+    "x-api-key",
+    "x-curtain-token",
+    "HTTP_X_API_KEY",
 ]
 
 
@@ -298,7 +303,8 @@ DATACITE_MAX_DOI_PER_DAY_PER_USER = int(os.environ.get("DATACITE_MAX_DOI_PER_DAY
 if os.environ.get("DATACITE_TEST_MODE") == "False":
     DATACITE_TEST_MODE = False
 
-if os.environ.get("WORKING_ENV") == "DEBUG":
+if WORKING_ENV == "DEBUG":
+    DEBUG = os.environ.get("DEBUG", "True") == "True"
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.postgresql',
@@ -323,7 +329,7 @@ if os.environ.get("WORKING_ENV") == "DEBUG":
         },
     }
 
-if os.environ.get("WORKING_ENV") == "PRODUCTION":
+if WORKING_ENV == "PRODUCTION":
     EMAIL_BACKEND = 'django_ses.SESBackend'
     NOTIFICATION_EMAIL_FROM = os.environ.get("NOTIFICATION_EMAIL_FROM", "")
     AWS_SES_ACCESS_KEY_ID = os.environ.get("AWS_SES_ACCESS_KEY_ID", "")
@@ -333,7 +339,24 @@ if os.environ.get("WORKING_ENV") == "PRODUCTION":
     AWS_SES_REGION_ENDPOINT = os.environ.get('AWS_SES_REGION_ENDPOINT', 'email.us-east-1.amazonaws.com')
     DEBUG = os.environ.get("DEBUG", "False") == "True"
     SECRET_KEY = os.environ.get("SECRET_KEY")
-    ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "http://localhost,http://127.0.0.1").split(",")
+    if not SECRET_KEY:
+        raise RuntimeError("SECRET_KEY environment variable must be set when WORKING_ENV=PRODUCTION")
+    ALLOWED_HOSTS = [
+        h.strip()
+        for h in os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
+        if h.strip()
+    ]
+
+    # Reverse-proxy & transport security (CapRover Nginx terminates TLS)
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SESSION_COOKIE_HTTPONLY = True
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_HSTS_SECONDS = int(os.environ.get("SECURE_HSTS_SECONDS", "31536000"))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.postgresql',
@@ -361,8 +384,21 @@ if os.environ.get("WORKING_ENV") == "PRODUCTION":
     if os.environ.get("POSTGRES_SSL", "0") == "1":
         DATABASES['default']['OPTIONS'] = {'sslmode': 'require'}
 
-    CORS_ORIGIN_WHITELIST = os.environ.get("DJANGO_CORS_WHITELIST").split(",")
-    CSRF_TRUSTED_ORIGINS = os.environ.get("DJANGO_CORS_WHITELIST").split(",")
+    CORS_ALLOWED_ORIGINS = [
+        o.strip()
+        for o in os.environ.get("DJANGO_CORS_WHITELIST", "").split(",")
+        if o.strip()
+    ]
+    if os.environ.get("DJANGO_CSRF_TRUSTED_ORIGINS"):
+        CSRF_TRUSTED_ORIGINS = [
+            o.strip()
+            for o in os.environ.get("DJANGO_CSRF_TRUSTED_ORIGINS", "").split(",")
+            if o.strip()
+        ]
+    else:
+        CSRF_TRUSTED_ORIGINS = [
+            f"https://{h}" for h in ALLOWED_HOSTS if h and h not in ("localhost", "127.0.0.1")
+        ]
     if os.environ.get("STORAGE_BACKEND") == "gcloud":
         from google.oauth2 import service_account
         STORAGES["default"]["BACKEND"] = 'storages.backends.gcloud.GoogleCloudStorage'
@@ -451,16 +487,24 @@ DRF_CHUNKED_UPLOAD_CHECKSUM = "sha256"
 
 JWT_ACCESS_TOKEN_LIFETIME_MINUTES = int(os.environ.get("JWT_ACCESS_TOKEN_LIFETIME_MINUTES", "60"))
 JWT_REFRESH_TOKEN_LIFETIME_DAYS = int(os.environ.get("JWT_REFRESH_TOKEN_LIFETIME_DAYS", "1"))
-JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS = int(os.environ.get("JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS", "30"))
+JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS = int(os.environ.get("JWT_REMEMBER_ME_ACCESS_TOKEN_LIFETIME_DAYS", "1"))
 JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS = int(os.environ.get("JWT_REMEMBER_ME_REFRESH_TOKEN_LIFETIME_DAYS", "90"))
+JWT_ROTATE_REFRESH_TOKENS = os.environ.get("JWT_ROTATE_REFRESH_TOKENS", "False") == "True"
 
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(minutes=JWT_ACCESS_TOKEN_LIFETIME_MINUTES),
     'REFRESH_TOKEN_LIFETIME': timedelta(days=JWT_REFRESH_TOKEN_LIFETIME_DAYS),
-    'ROTATE_REFRESH_TOKENS': False,
-    'BLACKLIST_AFTER_ROTATION': False,
+    'ROTATE_REFRESH_TOKENS': JWT_ROTATE_REFRESH_TOKENS,
+    'BLACKLIST_AFTER_ROTATION': JWT_ROTATE_REFRESH_TOKENS,
     'UPDATE_LAST_LOGIN': True,
     'ALGORITHM': 'HS256',
     'SIGNING_KEY': SECRET_KEY,
     'AUTH_HEADER_TYPES': ('Bearer',),
 }
+
+WEBSOCKET_REQUIRE_AUTH = os.environ.get("WEBSOCKET_REQUIRE_AUTH", "False") == "True"
+WEBSOCKET_ALLOWED_ORIGINS = list(dict.fromkeys(
+    list(CORS_ALLOWED_ORIGINS)
+    + [f"https://{h}" for h in ALLOWED_HOSTS if h]
+    + ([f"http://{h}" for h in ALLOWED_HOSTS if h] if WORKING_ENV != "PRODUCTION" else [])
+))

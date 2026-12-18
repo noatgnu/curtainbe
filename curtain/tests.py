@@ -12,7 +12,8 @@ from rest_framework import status
 from unittest.mock import patch, MagicMock
 from datetime import timedelta
 from django.utils import timezone
-from curtain.models import ExtraProperties, SocialPlatform, UserPublicKey, Curtain, CurtainCollection, DataCite, LastAccess
+from curtain.models import ExtraProperties, SocialPlatform, UserPublicKey, Curtain, CurtainCollection, DataCite, LastAccess, \
+    DataFilterList, KinaseLibraryModel, UserAPIKey, DataAESEncryptionFactors, PermanentLinkRequest, CurtainAccessToken
 from curtain.admin import DataCiteAdmin
 from curtain.datacite_form import clean_datacite_form_data, DEFAULT_PUBLISHER, DEFAULT_TYPES
 from curtainbe import settings
@@ -403,6 +404,7 @@ class CleanDataCiteFormDataTest(TestCase):
             {"description": "methods", "descriptionType": "Methods"},
         ])
 
+@override_settings(CACHES={'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}})
 class CurtainExpiryVisibilityTest(TestCase):
 
     def setUp(self):
@@ -436,3 +438,414 @@ class CurtainExpiryVisibilityTest(TestCase):
     def test_permanent_session_always_visible(self):
         curtain = self._create_curtain(expiry_days=90, last_access_days_ago=400, permanent=True)
         self.assertEqual(self._get(curtain).status_code, status.HTTP_200_OK)
+
+
+@override_settings(
+    CACHES={'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}},
+    CURTAIN_ALLOW_NON_STAFF_DELETE=False,
+    CURTAIN_ALLOW_NON_USER_POST=False,
+    CURTAIN_ALLOW_USER_SET_PERMANENT=False,
+)
+class SecurityRegressionTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.owner = User.objects.create_user(username='owner', password='StrongPassword123!')
+        ExtraProperties.objects.create(user=self.owner)
+        self.other = User.objects.create_user(username='other', password='StrongPassword123!')
+        ExtraProperties.objects.create(user=self.other)
+        self.staff = User.objects.create_user(username='staff', password='StrongPassword123!', is_staff=True)
+        ExtraProperties.objects.create(user=self.staff)
+
+        self.private_curtain = Curtain.objects.create(
+            name='Private Session',
+            description='secret',
+            file=SimpleUploadedFile('private.json', b'{"secret": true}'),
+            enable=False,
+            permanent=False,
+            encrypted=True,
+        )
+        self.private_curtain.owners.add(self.owner)
+        DataAESEncryptionFactors.objects.create(
+            curtain=self.private_curtain,
+            encrypted_decryption_key='enc-key',
+            encrypted_iv='enc-iv',
+        )
+
+        self.public_curtain = Curtain.objects.create(
+            name='Public Session',
+            description='public',
+            file=SimpleUploadedFile('public.json', b'{"public": true}'),
+            enable=True,
+            permanent=False,
+        )
+        self.public_curtain.owners.add(self.owner)
+
+    # --- 1. UserViewSet privilege escalation & enumeration ---
+
+    def test_user_cannot_escalate_to_staff_or_enumerate_users(self):
+        self.client.force_authenticate(user=self.other)
+
+        res_patch = self.client.patch(
+            reverse('user-detail', kwargs={'pk': self.other.pk}),
+            {'is_staff': True},
+            format='json',
+        )
+        self.assertEqual(res_patch.status_code, status.HTTP_403_FORBIDDEN)
+        self.other.refresh_from_db()
+        self.assertFalse(self.other.is_staff)
+
+        res_list = self.client.get(reverse('user-list'))
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        usernames = [u['username'] for u in res_list.data['results']]
+        self.assertEqual(usernames, ['other'])
+
+        res_del = self.client.delete(reverse('user-detail', kwargs={'pk': self.staff.pk}))
+        self.assertEqual(res_del.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(User.objects.filter(pk=self.staff.pk).exists())
+
+    # --- 2. CurtainViewSet permission bypasses ---
+
+    def test_private_curtain_blocked_for_anon_and_non_owners(self):
+        # Anonymous list hides private curtains
+        res_list = self.client.get(reverse('curtain-list'))
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        link_ids = [item['link_id'] for item in res_list.data['results']]
+        self.assertNotIn(str(self.private_curtain.link_id), link_ids)
+        self.assertIn(str(self.public_curtain.link_id), link_ids)
+
+        # Anonymous retrieve / download / encryption factors / get_owners / delete all blocked
+        detail_url = reverse('curtain-detail', kwargs={'link_id': self.private_curtain.link_id})
+        download_url = f'/curtain/{self.private_curtain.link_id}/download/token=/'
+        get_ef_url = reverse('curtain-get-encryption-factors', kwargs={'link_id': self.private_curtain.link_id})
+        set_ef_url = reverse('curtain-set-encryption-factors', kwargs={'link_id': self.private_curtain.link_id})
+        owners_url = reverse('curtain-get-owners', kwargs={'link_id': self.private_curtain.link_id})
+
+        for client_user in (None, self.other):
+            self.client.force_authenticate(user=client_user)
+            self.assertIn(self.client.get(detail_url).status_code, (401, 403))
+            self.assertIn(self.client.get(download_url).status_code, (401, 403))
+            self.assertIn(self.client.get(get_ef_url).status_code, (401, 403))
+            self.assertIn(
+                self.client.post(set_ef_url, {'encryption_key': 'k', 'encryption_iv': 'iv'}, format='json').status_code,
+                (401, 403),
+            )
+            self.assertIn(self.client.get(owners_url).status_code, (401, 403))
+            self.assertIn(self.client.delete(detail_url).status_code, (401, 403))
+            self.assertTrue(Curtain.objects.filter(pk=self.private_curtain.pk).exists())
+
+    def test_private_curtain_accessible_to_owner_and_valid_share_token(self):
+        self.client.force_authenticate(user=self.owner)
+        token_res = self.client.post(
+            reverse('curtain-generate-token', kwargs={'link_id': self.private_curtain.link_id}),
+            {'lifetime': 7},
+            format='json',
+        )
+        self.assertEqual(token_res.status_code, status.HTTP_200_OK)
+        share_token = token_res.data['token']
+
+        # Anonymous user with valid share token can download private curtain
+        self.client.force_authenticate(user=None)
+        dl_res = self.client.get(f'/curtain/{self.private_curtain.link_id}/download/token={share_token}/')
+        self.assertEqual(dl_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(dl_res.data, {'secret': True})
+
+        # Share token cannot be used to overwrite encryption factors
+        set_ef_url = reverse('curtain-set-encryption-factors', kwargs={'link_id': self.private_curtain.link_id})
+        ef_res = self.client.post(
+            set_ef_url,
+            {'encryption_key': 'hijack', 'encryption_iv': 'hijack'},
+            format='json',
+            HTTP_X_CURTAIN_TOKEN=share_token,
+        )
+        self.assertIn(ef_res.status_code, (401, 403))
+
+    def test_curtain_create_enforces_non_user_post_and_permanent_default(self):
+        # Anonymous POST denied when CURTAIN_ALLOW_NON_USER_POST=False
+        res_anon = self.client.post(
+            reverse('curtain-list'),
+            {'file': SimpleUploadedFile('a.json', b'{}'), 'description': 'anon'},
+            format='multipart',
+        )
+        self.assertIn(res_anon.status_code, (401, 403))
+
+        # Authenticated non-staff omitting permanent gets permanent=False
+        self.client.force_authenticate(user=self.owner)
+        res_create = self.client.post(
+            reverse('curtain-list'),
+            {'file': SimpleUploadedFile('b.json', b'{}'), 'description': 'auth'},
+            format='multipart',
+        )
+        self.assertEqual(res_create.status_code, status.HTTP_200_OK)
+        self.assertFalse(res_create.data['permanent'])
+
+        # Explicitly requesting permanent=True is rejected for non-staff
+        res_perm = self.client.post(
+            reverse('curtain-list'),
+            {'file': SimpleUploadedFile('c.json', b'{}'), 'permanent': 'True'},
+            format='multipart',
+        )
+        self.assertEqual(res_perm.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_add_owner_rejects_xss_username_and_accepts_orcid(self):
+        self.client.force_authenticate(user=self.owner)
+        url = reverse('curtain-add-owner', kwargs={'link_id': self.private_curtain.link_id})
+
+        bad = self.client.patch(url, {'username': '<img src=x onerror=alert(1)>'}, format='json')
+        self.assertEqual(bad.status_code, status.HTTP_400_BAD_REQUEST)
+
+        good = self.client.patch(url, {'username': '0000-0001-2345-6789'}, format='json')
+        self.assertEqual(good.status_code, status.HTTP_204_NO_CONTENT)
+        created = User.objects.get(username='0000-0001-2345-6789')
+        self.assertFalse(created.has_usable_password())
+
+    # --- 3. DataFilterList & KinaseLibrary authorization ---
+
+    def test_default_data_filter_and_kinase_library_protected(self):
+        default_filter = DataFilterList.objects.create(name='Global', category='Default', data='A\nB', default=True)
+        kinase = KinaseLibraryModel.objects.create(entry='P12345', position=10, residue='S', data='{}')
+
+        for client_user in (None, self.other):
+            self.client.force_authenticate(user=client_user)
+            del_filter = self.client.delete(reverse('datafilterlist-detail', kwargs={'pk': default_filter.pk}))
+            self.assertIn(del_filter.status_code, (401, 403))
+            del_kinase = self.client.delete(reverse('kinaselibrarymodel-detail', kwargs={'pk': kinase.pk}))
+            self.assertIn(del_kinase.status_code, (401, 403))
+
+        self.assertTrue(DataFilterList.objects.filter(pk=default_filter.pk).exists())
+        self.assertTrue(KinaseLibraryModel.objects.filter(pk=kinase.pk).exists())
+
+    # --- 4. SSRF protection ---
+
+    @patch('curtain.views.requests.get')
+    def test_interactome_atlas_proxy_blocks_ssrf(self, mock_get):
+        url = reverse('interactome_atlas_proxy')
+        for malicious in (
+            'http://169.254.169.254/latest/meta-data/',
+            'HTTP://captain-captain:3000/api/v2/user',
+            'https://evil.example.com/interactome-atlas.org',
+            'https://interactome-atlas.org@evil.example.com/data',
+            'file:///etc/passwd',
+        ):
+            res = self.client.post(url, {'link': malicious}, format='json')
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, f'Failed to block {malicious}')
+        mock_get.assert_not_called()
+
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {'ok': True}
+        mock_get.return_value = mock_resp
+        ok = self.client.post(url, {'link': 'http://www.interactome-atlas.org/api/v1/test?a=1'}, format='json')
+        self.assertEqual(ok.status_code, status.HTTP_200_OK)
+        mock_get.assert_called_once_with(
+            'https://interactome-atlas.org/api/v1/test?a=1',
+            timeout=15,
+            allow_redirects=False,
+        )
+
+    @patch('curtain.view_sets.requests.get')
+    def test_proxy_orcid_rejects_invalid_orcid(self, mock_get):
+        self.client.force_authenticate(user=self.owner)
+        res = self.client.get(reverse('datacite-proxy-orcid'), {'orcid': '../../admin'})
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        mock_get.assert_not_called()
+
+    # --- 5. Collection mass-assignment & draft DataCite file leaks ---
+
+    def test_collection_cannot_attach_foreign_curtain_via_patch_and_hides_private_ids(self):
+        other_col = CurtainCollection.objects.create(name='Other Col', owner=self.other, enable=True)
+        self.client.force_authenticate(user=self.other)
+        self.client.patch(
+            reverse('curtaincollection-detail', kwargs={'pk': other_col.pk}),
+            {'curtains': [self.private_curtain.pk]},
+            format='json',
+        )
+        other_col.refresh_from_db()
+        self.assertEqual(other_col.curtains.count(), 0)
+
+        owner_col = CurtainCollection.objects.create(name='Owner Col', owner=self.owner, enable=True)
+        owner_col.curtains.add(self.private_curtain, self.public_curtain)
+        self.client.force_authenticate(user=None)
+        res = self.client.get(reverse('curtaincollection-detail', kwargs={'pk': owner_col.pk}))
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['curtains'], [self.public_curtain.pk])
+
+        # Disabled collection curtains endpoint returns 404 to non-owners
+        owner_col.enable = False
+        owner_col.save()
+        res_curtains = self.client.get(reverse('curtaincollection-curtains', kwargs={'pk': owner_col.pk}))
+        self.assertEqual(res_curtains.status_code, status.HTTP_404_NOT_FOUND)
+
+    @patch('curtain.view_sets.DataCiteRESTClient')
+    @patch('curtain.view_sets.schema45')
+    def test_datacite_enforces_token_suffix_collection_ownership_and_draft_file_privacy(self, mock_schema, mock_client_cls):
+        mock_schema.validate.return_value = True
+        owner_col = CurtainCollection.objects.create(name='Private Col', owner=self.owner, enable=False)
+        owner_col.curtains.add(self.private_curtain)
+
+        other_curtain = Curtain.objects.create(
+            name='Other Curtain',
+            description='desc',
+            file=SimpleUploadedFile('other.json', b'{"x": 1}'),
+            enable=True,
+        )
+        other_curtain.owners.add(self.other)
+
+        self.client.force_authenticate(user=self.other)
+        signer = TimestampSigner()
+        # Mismatched suffix rejected
+        bad_suffix = self.client.post(
+            reverse('datacite-list'),
+            {
+                'contact_email': 'a@b.com',
+                'pii_statement': 'none',
+                'token': signer.sign('suffix-a'),
+                'linkID': str(other_curtain.link_id),
+                'form': {'titles': [{'title': 'T'}], 'suffix': 'suffix-b'},
+            },
+            format='json',
+        )
+        self.assertEqual(bad_suffix.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Foreign collection rejected with 403
+        foreign_col = self.client.post(
+            reverse('datacite-list'),
+            {
+                'contact_email': 'a@b.com',
+                'pii_statement': 'none',
+                'token': signer.sign('suffix-c'),
+                'linkID': str(other_curtain.link_id),
+                'collection_id': owner_col.id,
+                'form': {'titles': [{'title': 'T'}], 'suffix': 'suffix-c'},
+            },
+            format='json',
+        )
+        self.assertEqual(foreign_col.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Draft DataCite local_file cannot be fetched by anonymous or non-owners
+        draft_dc = DataCite.objects.create(
+            user=self.owner,
+            curtain=self.private_curtain,
+            status='draft',
+            title='Draft',
+        )
+        draft_dc.rebuild_local_files(update_doi_api=False)
+        file_url = reverse('datacite_file', kwargs={'datacite_id': draft_dc.id})
+
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.get(file_url).status_code, status.HTTP_404_NOT_FOUND)
+        self.client.force_authenticate(user=self.other)
+        self.assertEqual(self.client.get(file_url).status_code, status.HTTP_404_NOT_FOUND)
+        self.client.force_authenticate(user=self.owner)
+        self.assertEqual(self.client.get(file_url).status_code, status.HTTP_200_OK)
+
+        # Once published, anonymous access is allowed
+        draft_dc.status = 'published'
+        draft_dc.save()
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.get(file_url).status_code, status.HTTP_200_OK)
+
+    # --- 6. PermanentLinkRequest status forging & ownership ---
+
+    def test_permanent_link_request_cannot_forge_status_or_target_foreign_curtain(self):
+        self.client.force_authenticate(user=self.other)
+        foreign = self.client.post(
+            reverse('permanentlinkrequest-list'),
+            {'curtain': self.private_curtain.pk, 'request_type': 'permanent', 'status': 'approved'},
+            format='json',
+        )
+        self.assertEqual(foreign.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.owner)
+        own = self.client.post(
+            reverse('permanentlinkrequest-list'),
+            {
+                'curtain': self.private_curtain.pk,
+                'request_type': 'permanent',
+                'status': 'approved',
+                'admin_notes': 'forged',
+            },
+            format='json',
+        )
+        self.assertEqual(own.status_code, status.HTTP_201_CREATED)
+        req_obj = PermanentLinkRequest.objects.get(pk=own.data['id'])
+        self.assertEqual(req_obj.status, 'pending')
+        self.assertIsNone(req_obj.admin_notes)
+
+    # --- 7. API Key auth errors & scope enforcement ---
+
+    def test_api_key_invalid_returns_auth_error_and_readonly_key_blocks_writes(self):
+        # Invalid key returns 401/403 (never 500)
+        res_bad = self.client.get(reverse('curtain-list'), HTTP_X_API_KEY='invalid.keyvalue')
+        self.assertIn(res_bad.status_code, (401, 403))
+
+        # Read-only API key can GET, cannot POST/PATCH/DELETE
+        _, raw_key = UserAPIKey.objects.create_key(
+            name='ro-key',
+            user=self.owner,
+            can_read=True,
+            can_create=False,
+            can_update=False,
+            can_delete=False,
+        )
+        res_get = self.client.get(
+            reverse('curtain-detail', kwargs={'link_id': self.private_curtain.link_id}),
+            HTTP_X_API_KEY=raw_key,
+        )
+        self.assertEqual(res_get.status_code, status.HTTP_200_OK)
+
+        res_post = self.client.post(
+            reverse('curtain-list'),
+            {'file': SimpleUploadedFile('k.json', b'{}')},
+            format='multipart',
+            HTTP_X_API_KEY=raw_key,
+        )
+        self.assertEqual(res_post.status_code, status.HTTP_403_FORBIDDEN)
+
+        res_patch = self.client.patch(
+            reverse('curtain-detail', kwargs={'link_id': self.private_curtain.link_id}),
+            {'description': 'mutated'},
+            format='json',
+            HTTP_X_API_KEY=raw_key,
+        )
+        self.assertEqual(res_patch.status_code, status.HTTP_403_FORBIDDEN)
+
+    # --- 8. ORCID inactive user, Logout cross-user blacklist, JobResultView privacy ---
+
+    @patch('curtain.views.requests.post')
+    def test_orcid_blocks_inactive_user(self, mock_post):
+        inactive = User.objects.create_user(username='0000-0002-1111-2222', password='x', is_active=False)
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {'orcid': inactive.username}
+        mock_post.return_value = mock_resp
+
+        res = self.client.post(
+            reverse('orcid_login'),
+            {'auth_token': 'code123', 'redirect_uri': 'http://localhost:4200/'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_logout_blocks_blacklisting_another_users_refresh_token(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+        owner_refresh = str(RefreshToken.for_user(self.owner))
+        self.client.force_authenticate(user=self.other)
+        res = self.client.post(reverse('auth_logout'), {'refresh_token': owner_refresh}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+
+    @patch('curtain.views.django_rq.get_connection')
+    @patch('curtain.views.Job.fetch')
+    def test_job_result_blocks_unauthorized_access_to_private_job(self, mock_fetch, mock_conn):
+        mock_job = MagicMock()
+        mock_job.meta = {'has_private': True, 'user_id': self.owner.id}
+        mock_job.get_status.return_value = 'finished'
+        mock_job.result = {'secret': 'data'}
+        mock_fetch.return_value = mock_job
+
+        url = reverse('job_result', kwargs={'job_id': 'job-123'})
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(user=self.other)
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(user=self.owner)
+        res_owner = self.client.get(url)
+        self.assertEqual(res_owner.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_owner.data, {'secret': 'data'})

@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import os
+import re
 import uuid
 from datetime import timedelta
 
@@ -18,6 +19,7 @@ from django.db.models import Q, Count, OuterRef, Subquery, Prefetch, F, DateTime
 from django.db.models.functions import Coalesce
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.crypto import get_random_string
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import cache_page, never_cache
 # from django_sendfile import sendfile
@@ -26,6 +28,7 @@ from rest_flex_fields import is_expanded
 from rest_flex_fields.views import FlexFieldsMixin
 from rest_framework import viewsets, filters, permissions
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError, PermissionDenied
 from curtain.throttling import BurstRateThrottle, SustainedRateThrottle, UploadThrottle, CreateThrottle, AuthThrottle
 from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.parsers import MultiPartParser, JSONParser
@@ -43,7 +46,8 @@ from curtain.models import Curtain, CurtainAccessToken, KinaseLibraryModel, Data
     DataAESEncryptionFactors, LastAccess, DataCite, Announcement, PermanentLinkRequest, CurtainCollection
 from curtain.permissions import IsOwnerOrReadOnly, IsFileOwnerOrPublic, IsCurtainOwnerOrPublic, HasCurtainToken, \
     IsCurtainOwner, IsNonUserPostAllow, IsDataFilterListOwner, HasUserAPIKey, IsCollectionOwner, \
-    IsAdminUserOrCurtainOwner
+    IsAdminUserOrCurtainOwner, CurtainViewSetPermission, CanAccessCurtainWithToken, \
+    IsAdminOrOwnerOrHasCurtainToken, DataFilterListPermission, IsAdminOrReadOnly
 from curtain.pydantic_models import DataCiteForm
 from curtain.datacite_form import clean_datacite_form_data
 from curtain.serializers import UserSerializer, CurtainSerializer, KinaseLibrarySerializer, DataFilterListSerializer, \
@@ -61,18 +65,28 @@ import kinase_library as kl
 class UserViewSet(FlexFieldsMixin, FiltersMixin, viewsets.ModelViewSet):
     """
     A viewset for viewing and editing user instances.
+    Non-staff users may only view their own user record; write/delete and
+    cross-user access require staff privileges.
     """
     queryset = User.objects.all()
     serializer_class = UserSerializer
     permission_classes = (permissions.IsAuthenticated,)
 
-    def get_queryset(self):
-        if is_expanded(self.request, 'project'):
-            self.queryset = self.queryset.prefetch_related('project')
-        if is_expanded(self.request, 'curtain'):
-            self.queryset = self.queryset.prefetch_related('curtain')
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAdminUser()]
 
-        return self.queryset
+    def get_queryset(self):
+        qs = User.objects.all()
+        if not self.request.user.is_staff:
+            qs = qs.filter(pk=self.request.user.pk)
+        if is_expanded(self.request, 'project'):
+            qs = qs.prefetch_related('project')
+        if is_expanded(self.request, 'curtain'):
+            qs = qs.prefetch_related('curtain')
+
+        return qs
 
 
 class DataFilterListViewSet(FiltersMixin, viewsets.ModelViewSet):
@@ -84,7 +98,7 @@ class DataFilterListViewSet(FiltersMixin, viewsets.ModelViewSet):
     queryset = DataFilterList.objects.all()
     serializer_class = DataFilterListSerializer
     filter_backends = [filters.OrderingFilter]
-    permission_classes = [IsDataFilterListOwner | permissions.IsAuthenticatedOrReadOnly, ]
+    permission_classes = [DataFilterListPermission]
     parser_classes = [MultiPartParser, JSONParser]
     ordering_fields = ("id", "name", "category")
     ordering = ("name", "category", "id")
@@ -106,16 +120,17 @@ class DataFilterListViewSet(FiltersMixin, viewsets.ModelViewSet):
             query.add(Q(data__icontains=data), Q.OR)
         if category:
             query.add(Q(category__icontains=category), Q.OR)
-        result = self.queryset.filter(query)
-        if self.request.user:
-            if self.request.user.is_authenticated:
-                query = Q()
-                query.add(Q(default=True), Q.OR)
-                query.add(Q(user=self.request.user), Q.OR)
-                return result.filter(query).distinct()
+        result = DataFilterList.objects.filter(query)
+        if self.request.user and self.request.user.is_authenticated:
+            if self.request.user.is_staff:
+                return result.distinct()
+            query = Q(default=True) | Q(user=self.request.user)
+            return result.filter(query).distinct()
         return result.filter(default=True).distinct()
 
     def create(self, request, *args, **kwargs):
+        if "name" not in self.request.data or "data" not in self.request.data:
+            return Response({"error": "Both 'name' and 'data' are required."}, status=status.HTTP_400_BAD_REQUEST)
         filter_list = DataFilterList(
             name=self.request.data["name"],
             data=self.request.data["data"],
@@ -152,7 +167,7 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
     serializer_class = CurtainSerializer
     filter_backends = [filters.OrderingFilter]
     parser_classes = [MultiPartParser, JSONParser]
-    permission_classes = [(permissions.IsAdminUser | IsNonUserPostAllow | IsCurtainOwnerOrPublic), ]
+    permission_classes = [CurtainViewSetPermission]
     lookup_field = 'link_id'
     ordering_fields = ("id", "created")
     ordering = ("created", "id")
@@ -173,16 +188,27 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
         return [BurstRateThrottle(), SustainedRateThrottle()]
 
     def get_permissions(self):
-        if self.action in ['update', 'partial_update']:
+        if self.action in [
+            'update', 'partial_update', 'generate_token', 'set_encryption_factors',
+            'get_ownership', 'add_owner', 'remove_owner'
+        ]:
             return [IsAdminUserOrCurtainOwner()]
-        return [permission() for permission in self.permission_classes]
+        if self.action in ['download', 'get_encryption_factors']:
+            return [CanAccessCurtainWithToken()]
+        if self.action == 'get_owners':
+            return [IsAdminOrOwnerOrHasCurtainToken()]
+        if self.action in ['create_encrypted', 'get_curtain_list']:
+            return [permissions.IsAuthenticated()]
+        if self.action in ['api_create', 'api_create_encrypted', 'api_update']:
+            return [HasUserAPIKey()]
+        return [CurtainViewSetPermission()]
 
     def get_queryset(self):
         latest_last_access_subquery = LastAccess.objects.filter(
             curtain=OuterRef('pk')
         ).order_by('-last_access').values('last_access')[:1]
 
-        self.queryset = self.queryset.annotate(
+        qs = Curtain.objects.annotate(
             latest_last_access=Subquery(latest_last_access_subquery)
         ).annotate(
             expires_at=ExpressionWrapper(
@@ -192,17 +218,25 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
         )
 
         query = Q(permanent=True) | Q(expires_at__gte=timezone.now())
-        self.queryset = self.queryset.filter(query).prefetch_related(
+        qs = qs.filter(query).prefetch_related(
             Prefetch('data_cite', queryset=DataCite.objects.select_related('curtain').order_by('-updated'), to_attr='prefetched_data_cite')
         )
 
-        return self.queryset
+        if self.action == 'list':
+            user = self.request.user
+            if user and user.is_authenticated:
+                if not user.is_staff:
+                    qs = qs.filter(Q(enable=True) | Q(owners=user)).distinct()
+            else:
+                qs = qs.filter(enable=True)
+
+        return qs
 
     def get_object(self):
         return super().get_object()
 
     @action(methods=["get"], url_path="download/?token=(?P<token>[^/]*)", detail=True, permission_classes=[
-        permissions.IsAdminUser | HasCurtainToken | IsCurtainOwnerOrPublic
+        CanAccessCurtainWithToken
     ])
     @method_decorator(cache_page(0))
     def download(self, request, pk=None, link_id=None, token=None):
@@ -213,14 +247,6 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
         """
 
         c = self.get_object()
-        # return sendfile(request, c.file.url)
-        # headers = {
-        #     'Location': c.file.url,
-        #     "Access-Control-Allow-Origin": request.headers['Origin'],
-        #     "Access-Control-Allow-Credentials": "true",
-        #     "Vary": "Origin",
-        # }
-        # logging.info(c.file.url)
         LastAccess.objects.create(curtain=c)
         # check if storage backend is S3 or similar
         if settings.STORAGES["default"]["BACKEND"] == "storages.backends.gcloud.GoogleCloudStorage" or settings.STORAGES["default"]["BACKEND"] == "storages.backends.s3boto3.S3Boto3Storage":
@@ -241,8 +267,15 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
         Generates a time-limited access token for a Curtain.
         """
         c = self.get_object()
+        try:
+            lifetime_days = float(self.request.data["lifetime"])
+        except (KeyError, TypeError, ValueError):
+            return Response(data={"error": "Valid 'lifetime' (in days) is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if lifetime_days <= 0 or lifetime_days > 365:
+            return Response(data={"error": "Token lifetime must be between 1 and 365 days."}, status=status.HTTP_400_BAD_REQUEST)
+
         a = AccessToken()
-        a.set_exp(lifetime=timedelta(days=self.request.data["lifetime"]))
+        a.set_exp(lifetime=timedelta(days=lifetime_days))
         ca = CurtainAccessToken(token=str(a), curtain=c)
         ca.save()
 
@@ -259,45 +292,60 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
         """
         return apply_encryption_request(self.request.data, curtain)
 
-    @action(methods=["get"], detail=True, permission_classes=[permissions.IsAdminUser | HasCurtainToken | IsCurtainOwnerOrPublic])
+    @action(methods=["get"], detail=True, permission_classes=[CanAccessCurtainWithToken])
     def get_encryption_factors(self, request, **kwargs):
         """
         Returns the encryption factors (key and IV) for an end-to-end encrypted Curtain.
         """
         c: Curtain = self.get_object()
         if c.encrypted:
-            factors = c.encryption_factors.all()[0]
+            factors = c.encryption_factors.first()
+            if not factors:
+                return Response(status=status.HTTP_404_NOT_FOUND)
             return Response(data={"encryption_key": factors.encrypted_decryption_key, "encryption_iv": factors.encrypted_iv})
         return Response(status=status.HTTP_400_BAD_REQUEST)
 
-    @action(methods=["post"], detail=True, permission_classes=[permissions.IsAdminUser | HasCurtainToken | IsCurtainOwnerOrPublic])
+    @action(methods=["post"], detail=True, permission_classes=[IsAdminUserOrCurtainOwner])
     def set_encryption_factors(self, request, **kwargs):
         """
         Sets the encryption factors (key and IV) for an end-to-end encrypted Curtain.
         """
         c: Curtain = self.get_object()
         if c.encrypted:
+            if "encryption_iv" not in request.data or "encryption_key" not in request.data:
+                return Response(status=status.HTTP_400_BAD_REQUEST)
             factors = DataAESEncryptionFactors(encrypted_iv=request.data["encryption_iv"], encrypted_decryption_key=request.data["encryption_key"], curtain=c)
             factors.save()
             return Response(status=status.HTTP_200_OK)
         return Response(status=status.HTTP_400_BAD_REQUEST)
 
+    def _update_user_link_limit(self, user):
+        if not user or isinstance(user, AnonymousUser) or not user.is_authenticated:
+            return
+        extra = getattr(user, "extraproperties", None)
+        if extra is None:
+            return
+        if settings.CURTAIN_DEFAULT_USER_LINK_LIMIT != 0:
+            total_count = user.curtain.count()
+            extra.curtain_link_limit_exceed = total_count >= settings.CURTAIN_DEFAULT_USER_LINK_LIMIT
+        else:
+            extra.curtain_link_limit_exceed = False
+        extra.save()
+
     def create(self, request, **kwargs):
-        c = Curtain()
+        if "file" not in self.request.data:
+            return Response(data={"error": "'file' is required"}, status=status.HTTP_400_BAD_REQUEST)
+        c = Curtain(permanent=False)
         factors = self.encrypt_data(c)
-        c.file.save(str(c.link_id) + ".json", djangoFile(self.request.data["file"]))
         if "description" in self.request.data:
             c.description = self.request.data["description"]
 
         if "enable" in self.request.data:
-            if self.request.data["enable"] == "True":
-                c.enable = True
-            else:
-                c.enable = False
+            c.enable = str(self.request.data["enable"]) == "True"
         if "curtain_type" in self.request.data:
             c.curtain_type = self.request.data["curtain_type"]
         if "permanent" in self.request.data:
-            if self.request.data["permanent"] == "True":
+            if str(self.request.data["permanent"]) == "True":
                 if not settings.CURTAIN_ALLOW_USER_SET_PERMANENT and not request.user.is_staff:
                     return Response(data={"error": "Only staff users can set permanent to True"}, status=status.HTTP_403_FORBIDDEN)
                 c.permanent = True
@@ -305,28 +353,24 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
                 c.permanent = False
 
         if "expiry_duration" in self.request.data:
-            expiry_months = int(self.request.data["expiry_duration"])
+            try:
+                expiry_months = int(self.request.data["expiry_duration"])
+            except (TypeError, ValueError):
+                return Response(data={"error": "expiry_duration must be an integer"}, status=status.HTTP_400_BAD_REQUEST)
             if expiry_months not in [3, 6]:
                 if not request.user.is_staff:
                     return Response(data={"error": "expiry_duration must be 3 or 6 months"}, status=status.HTTP_400_BAD_REQUEST)
             c.expiry_duration = timedelta(days=expiry_months * 30)
 
+        c.file.save(str(c.link_id) + ".json", djangoFile(self.request.data["file"]))
         c.save()
         if factors is not None:
             factors.curtain = c
             factors.save()
-        if type(self.request.user) != AnonymousUser:
+        if type(self.request.user) != AnonymousUser and self.request.user.is_authenticated:
             c.owners.add(self.request.user)
+            self._update_user_link_limit(self.request.user)
         curtain_json = CurtainSerializer(c, many=False, context={"request": request})
-        if type(self.request.user) != AnonymousUser:
-            if settings.CURTAIN_DEFAULT_USER_LINK_LIMIT != 0:
-                total_count = self.request.user.curtain.count()
-                self.request.user.extraproperties.curtain_link_limit_exceed = total_count >= settings.CURTAIN_DEFAULT_USER_LINK_LIMIT
-            else:
-                self.request.user.extraproperties.curtain_link_limit_exceed = False
-            self.request.user.extraproperties.save()
-
-        print(curtain_json.data)
         return Response(data=curtain_json.data)
 
     @action(methods=["post"], detail=False, permission_classes=[permissions.IsAuthenticated])
@@ -334,21 +378,18 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
         """
         A dedicated endpoint for creating an encrypted Curtain.
         """
-        c = Curtain()
-        c.file.save(str(c.link_id) + ".json", djangoFile(self.request.data["file"]))
+        if "file" not in self.request.data:
+            return Response(data={"error": "'file' is required"}, status=status.HTTP_400_BAD_REQUEST)
+        c = Curtain(permanent=False)
         if "description" in self.request.data:
             c.description = self.request.data["description"]
 
-
         if "enable" in self.request.data:
-            if self.request.data["enable"] == "True":
-                c.enable = True
-            else:
-                c.enable = False
+            c.enable = str(self.request.data["enable"]) == "True"
         if "curtain_type" in self.request.data:
             c.curtain_type = self.request.data["curtain_type"]
         if "permanent" in self.request.data:
-            if self.request.data["permanent"] == "True":
+            if str(self.request.data["permanent"]) == "True":
                 if not settings.CURTAIN_ALLOW_USER_SET_PERMANENT and not request.user.is_staff:
                     return Response(data={"error": "Only staff users can set permanent to True"}, status=status.HTTP_403_FORBIDDEN)
                 c.permanent = True
@@ -356,82 +397,76 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
                 c.permanent = False
 
         if "expiry_duration" in self.request.data:
-            expiry_months = int(self.request.data["expiry_duration"])
+            try:
+                expiry_months = int(self.request.data["expiry_duration"])
+            except (TypeError, ValueError):
+                return Response(data={"error": "expiry_duration must be an integer"}, status=status.HTTP_400_BAD_REQUEST)
             if expiry_months not in [3, 6]:
                 if not request.user.is_staff:
                     return Response(data={"error": "expiry_duration must be 3 or 6 months"}, status=status.HTTP_400_BAD_REQUEST)
             c.expiry_duration = timedelta(days=expiry_months * 30)
 
         c.encrypted = True
+        c.file.save(str(c.link_id) + ".json", djangoFile(self.request.data["file"]))
         c.save()
-        curtain_json = CurtainSerializer(c, many=False, context={"request": request})
-        if settings.CURTAIN_DEFAULT_USER_LINK_LIMIT != 0:
-            total_count = self.request.user.curtain.count()
-            self.request.user.extraproperties.curtain_link_limit_exceed = total_count >= settings.CURTAIN_DEFAULT_USER_LINK_LIMIT
-        else:
-            self.request.user.extraproperties.curtain_link_limit_exceed = False
-        self.request.user.extraproperties.save()
-        if type(self.request.user) != AnonymousUser:
+        if type(self.request.user) != AnonymousUser and self.request.user.is_authenticated:
             c.owners.add(self.request.user)
+            self._update_user_link_limit(self.request.user)
+        curtain_json = CurtainSerializer(c, many=False, context={"request": request})
         return Response(data=curtain_json.data)
 
-    @action(methods=["post"], detail=False, permission_classes=[HasAPIKey])
+    def _resolve_api_key_user(self, request, required_flag):
+        key = request.META.get("HTTP_X_API_KEY")
+        if not key and "HTTP_AUTHORIZATION" in request.META:
+            parts = request.META["HTTP_AUTHORIZATION"].split()
+            if len(parts) == 2:
+                key = parts[1]
+        if not key:
+            return None, Response(status=status.HTTP_401_UNAUTHORIZED)
+        try:
+            api_key = UserAPIKey.objects.get_from_key(key)
+        except (UserAPIKey.DoesNotExist, ValueError):
+            return None, Response(status=status.HTTP_401_UNAUTHORIZED)
+        if not api_key.user or not api_key.user.is_active:
+            return None, Response(status=status.HTTP_401_UNAUTHORIZED)
+        if not getattr(api_key, required_flag, False):
+            return None, Response(status=status.HTTP_403_FORBIDDEN)
+        return api_key.user, None
+
+    @action(methods=["post"], detail=False, permission_classes=[HasUserAPIKey])
     def api_create(self, request, **kwargs):
         """
         Creates a new Curtain using an API key.
         """
-        if "HTTP_AUTHORIZATION" in request.META:
-            try:
-                key = request.META["HTTP_AUTHORIZATION"].split()[1]
-                api_key = UserAPIKey.objects.get_from_key(key)
-                if not api_key.can_create:
-                    return Response(status=status.HTTP_401_UNAUTHORIZED)
-                user = api_key.user
-                self.request.user = user
-            except ValueError as e:
-                return Response(status=status.HTTP_401_UNAUTHORIZED)
-
-        else:
-            return Response(status=status.HTTP_401_UNAUTHORIZED)
+        user, error_response = self._resolve_api_key_user(request, "can_create")
+        if error_response is not None:
+            return error_response
+        self.request.user = user
         return self.create(request, **kwargs)
 
-    @action(methods=["post"], detail=False, permission_classes=[HasAPIKey])
+    @action(methods=["post"], detail=False, permission_classes=[HasUserAPIKey])
     def api_create_encrypted(self, request, **kwargs):
         """
         Creates a new encrypted Curtain using an API key.
         """
-        if "HTTP_AUTHORIZATION" in request.META:
-            try:
-                key = request.META["HTTP_AUTHORIZATION"].split()[1]
-                api_key = UserAPIKey.objects.get_from_key(key)
-                if not api_key.can_create:
-                    return Response(status=status.HTTP_401_UNAUTHORIZED)
-                user = api_key.user
-                self.request.user = user
-            except ValueError as e:
-                return Response(status=status.HTTP_401_UNAUTHORIZED)
-
-        else:
-            return Response(status=status.HTTP_401_UNAUTHORIZED)
+        user, error_response = self._resolve_api_key_user(request, "can_create")
+        if error_response is not None:
+            return error_response
+        self.request.user = user
         return self.create_encrypted(request, **kwargs)
 
-    @action(methods=["patch"], detail=True, permission_classes=[IsAdminUserOrCurtainOwner])
+    @action(methods=["patch"], detail=True, permission_classes=[HasUserAPIKey])
     def api_update(self, request, **kwargs):
         """
         Updates a Curtain using an API key.
         """
-        if "HTTP_AUTHORIZATION" in request.META:
-            try:
-                key = request.META["HTTP_AUTHORIZATION"].split()[1]
-                api_key = UserAPIKey.objects.get_from_key(key)
-                user = api_key.user
-                if not api_key.can_update:
-                    return Response(status=status.HTTP_401_UNAUTHORIZED)
-                self.request.user = user
-            except ValueError as e:
-                return Response(status=status.HTTP_401_UNAUTHORIZED)
-        else:
-            return Response(status=status.HTTP_401_UNAUTHORIZED)
+        user, error_response = self._resolve_api_key_user(request, "can_update")
+        if error_response is not None:
+            return error_response
+        self.request.user = user
+        c = self.get_object()
+        if not user.is_staff and user not in c.owners.all():
+            return Response(status=status.HTTP_403_FORBIDDEN)
         return self.update(request, **kwargs)
 
     def update(self, request, *args, **kwargs):
@@ -483,7 +518,7 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
         return Response(data={"link_id": c.link_id, "ownership": False})
 
     @action(methods=["get"], detail=True, permission_classes=[
-        permissions.IsAdminUser | HasCurtainToken | IsCurtainOwner
+        IsAdminOrOwnerOrHasCurtainToken
     ])
     def get_owners(self, request, pk=None, link_id=None):
         """
@@ -499,19 +534,24 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
     def add_owner(self, request, pk=None, link_id=None):
         """
         Adds a new owner to the Curtain.
-        If the user does not exist, a new user is created.
+        If the user does not exist and the username is valid, creates a placeholder
+        account with an unusable password (e.g. for pre-sharing with an ORCID ID).
         """
         c = self.get_object()
         if "username" in self.request.data:
-            user = User.objects.filter(username=self.request.data["username"]).first()
+            username = str(self.request.data["username"]).strip()
+            if not username or not re.fullmatch(r"[A-Za-z0-9_.@-]{1,150}", username):
+                return Response(data={"error": "Invalid username format."}, status=status.HTTP_400_BAD_REQUEST)
+            user = User.objects.filter(username=username).first()
             if user:
                 if user not in c.owners.all():
                     c.owners.add(user)
                     c.save()
                 return Response(status=status.HTTP_204_NO_CONTENT)
             else:
-                user = User.objects.create_user(username=self.request.data["username"],
-                                                password=User.objects.make_random_password())
+                user = User(username=username)
+                user.set_unusable_password()
+                user.save()
                 if user not in c.owners.all():
                     c.owners.add(user)
                     c.save()
@@ -561,15 +601,11 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
         return Response(data=cs_json.data)
 
     def destroy(self, request, *args, **kwargs):
+        if not request.user.is_staff and not settings.CURTAIN_ALLOW_NON_STAFF_DELETE:
+            return Response(status=status.HTTP_403_FORBIDDEN)
         curtain = self.get_object()
-        print("Deleting", curtain)
         curtain.delete()
-        if settings.CURTAIN_DEFAULT_USER_LINK_LIMIT != 0:
-            total_count = self.request.user.curtain.count()
-            self.request.user.extraproperties.curtain_link_limit_exceed = total_count >= settings.CURTAIN_DEFAULT_USER_LINK_LIMIT
-        else:
-            self.request.user.extraproperties.curtain_link_limit_exceed = False
-        self.request.user.extraproperties.save()
+        self._update_user_link_limit(self.request.user)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -579,7 +615,7 @@ class KinaseLibraryViewSet(FiltersMixin, viewsets.ModelViewSet):
     """
     queryset = KinaseLibraryModel.objects.all()
     serializer_class = KinaseLibrarySerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly, ]
+    permission_classes = [IsAdminOrReadOnly]
     filter_backends = [filters.OrderingFilter]
     ordering_fields = ("id", "entry")
     ordering = ("entry")
@@ -731,6 +767,8 @@ class DataCiteViewSets(viewsets.ModelViewSet):
         try:
             suffix = signer.unsign(self.request.data["token"], max_age=timedelta(minutes=30))
             form_data = self.request.data["form"]
+            if not isinstance(form_data, dict) or form_data.get("suffix") != suffix:
+                return Response(data={"error": "Token does not match DOI suffix."}, status=status.HTTP_400_BAD_REQUEST)
             try:
                 schema45.validate(data=form_data)
             except ValueError as e:
@@ -754,6 +792,17 @@ class DataCiteViewSets(viewsets.ModelViewSet):
                         collection_id = self.request.data.get("collection") or self.request.data.get("collection_id")
                         if collection_id:
                             collection = CurtainCollection.objects.filter(id=collection_id).first()
+                            if not collection:
+                                return Response(data={"error": "Collection not found."}, status=status.HTTP_404_NOT_FOUND)
+                            if not self.request.user.is_staff and collection.owner != self.request.user:
+                                return Response(data={"error": "You do not own this collection."}, status=status.HTTP_403_FORBIDDEN)
+                            if not self.request.user.is_staff:
+                                for col_curtain in collection.curtains.all():
+                                    if not col_curtain.enable and not col_curtain.owners.filter(id=self.request.user.id).exists():
+                                        return Response(
+                                            data={"error": "Collection contains a private curtain you do not own."},
+                                            status=status.HTTP_403_FORBIDDEN
+                                        )
 
                         data_cite = DataCite(
                             user=self.request.user,
@@ -822,6 +871,9 @@ class DataCiteViewSets(viewsets.ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         data_cite = self.get_object()
+        if not request.user.is_staff:
+            if data_cite.user != request.user or data_cite.lock or data_cite.status == "published":
+                return Response(status=status.HTTP_403_FORBIDDEN)
         data_cite.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -871,21 +923,20 @@ class DataCiteViewSets(viewsets.ModelViewSet):
                     return Response(data=DataCiteSerializer(data_cite, many=False).data,status=status.HTTP_200_OK)
         return Response(status=status.HTTP_400_BAD_REQUEST)
 
-    @action(methods=["post"], detail=True, permission_classes=[permissions.IsAuthenticated])
+    @action(methods=["post"], detail=True, permission_classes=[permissions.IsAdminUser])
     def lock(self, request, pk=None):
         """
         Locks or unlocks a DataCite entry to prevent or allow editing.
         This action is restricted to staff users.
         """
+        if not request.user.is_staff:
+            return Response(status=status.HTTP_403_FORBIDDEN)
         data_cite = self.get_object()
-        if data_cite.lock:
-            if request.user.is_staff:
-                if data_cite.lock != request.data["lock"]:
-                    data_cite.lock = request.data["lock"]
-            else:
-                return Response(status=status.HTTP_401_UNAUTHORIZED)
+        if "lock" not in request.data:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        data_cite.lock = bool(request.data["lock"])
         data_cite.save()
-        return Response(data=DataCiteSerializer(data_cite, many=False).data,status=status.HTTP_200_OK)
+        return Response(data=DataCiteSerializer(data_cite, many=False).data, status=status.HTTP_200_OK)
 
     @action(methods=["get"], detail=False, permission_classes=[permissions.IsAuthenticated])
     def get_random_suffix(self, request, *args, **kwargs):
@@ -893,7 +944,7 @@ class DataCiteViewSets(viewsets.ModelViewSet):
         Retrieves a random DOI suffix from the DataCite API to ensure uniqueness.
         """
         datacite_url = f"{settings.DATACITE_API_URL}/dois/random?prefix={settings.DATACITE_PREFIX}"
-        response = requests.get(datacite_url)
+        response = requests.get(datacite_url, timeout=15)
         if response.status_code == 200:
             data = response.json()
             result = [i for i in data["dois"] if i.startswith(settings.DATACITE_PREFIX)]
@@ -919,10 +970,13 @@ class DataCiteViewSets(viewsets.ModelViewSet):
         A proxy to the ORCID API to retrieve public records.
         """
         orcid = self.request.query_params.get("orcid", None)
-        if orcid is None:
-            return Response(status=status.HTTP_400_BAD_REQUEST)
+        if orcid is None or not re.fullmatch(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]", orcid):
+            return Response(data={"error": "Invalid ORCID format."}, status=status.HTTP_400_BAD_REQUEST)
         orcid_url = f"https://orcid.org/{orcid}/public-record.json"
-        data = requests.get(orcid_url)
+        try:
+            data = requests.get(orcid_url, timeout=15, allow_redirects=False)
+        except requests.exceptions.RequestException:
+            return Response(status=status.HTTP_502_BAD_GATEWAY)
         if data.status_code == 200:
             return Response(data=data.json())
         else:
@@ -968,7 +1022,7 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
         return queryset
 
     def get_permissions(self):
-        if self.action in ['list', 'retrieve']:
+        if self.action in ['list', 'retrieve', 'curtains']:
             return [permissions.AllowAny()]
         return [permissions.IsAdminUser()]
 
@@ -1009,28 +1063,16 @@ class PermanentLinkRequestViewSet(viewsets.ModelViewSet):
         requested_expiry_months = serializer.validated_data.get('requested_expiry_months')
 
         if request_type == 'permanent' and curtain.permanent:
-            return Response(
-                data={"error": "This curtain is already permanent"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise ValidationError({"error": "This curtain is already permanent"})
 
         if request_type == 'extend' and not requested_expiry_months:
-            return Response(
-                data={"error": "requested_expiry_months is required for extend request type"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise ValidationError({"error": "requested_expiry_months is required for extend request type"})
 
         if request_type == 'extend' and requested_expiry_months <= 0:
-            return Response(
-                data={"error": "requested_expiry_months must be greater than 0"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise ValidationError({"error": "requested_expiry_months must be greater than 0"})
 
-        if not curtain.owners.filter(id=self.request.user.id).exists():
-            return Response(
-                data={"error": "You must be an owner of this curtain to request permanent status or expiry extension"},
-                status=status.HTTP_403_FORBIDDEN
-            )
+        if not self.request.user.is_staff and not curtain.owners.filter(id=self.request.user.id).exists():
+            raise PermissionDenied("You must be an owner of this curtain to request permanent status or expiry extension")
 
         existing_pending = PermanentLinkRequest.objects.filter(
             curtain=curtain,
@@ -1039,10 +1081,7 @@ class PermanentLinkRequestViewSet(viewsets.ModelViewSet):
         ).exists()
 
         if existing_pending:
-            return Response(
-                data={"error": "You already have a pending request for this curtain"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise ValidationError({"error": "You already have a pending request for this curtain"})
 
         serializer.save(requested_by=self.request.user)
 
@@ -1117,7 +1156,7 @@ class CurtainCollectionViewSet(viewsets.ModelViewSet):
         Require authentication for create operations.
         Require ownership for update, delete, add_curtain, and remove_curtain operations.
         """
-        if self.action in ['list', 'retrieve']:
+        if self.action in ['list', 'retrieve', 'curtains']:
             return [permissions.AllowAny()]
         elif self.action == 'create':
             return [permissions.IsAuthenticated()]
@@ -1169,7 +1208,7 @@ class CurtainCollectionViewSet(viewsets.ModelViewSet):
         Only returns enabled collections or collections owned by the requesting user.
         """
         collection = self.get_object()
-        is_owner = request.user.is_authenticated and request.user == collection.owner
+        is_owner = request.user.is_authenticated and (request.user == collection.owner or request.user.is_staff)
         if not collection.enable and not is_owner:
             return Response(
                 data={"error": "Collection not found"},
@@ -1263,18 +1302,24 @@ class CurtainCollectionViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK
         )
 
-    @action(detail=True, methods=['get'], permission_classes=[permissions.AllowAny()])
+    @action(detail=True, methods=['get'], permission_classes=[permissions.AllowAny])
     def curtains(self, request, pk=None):
         """
         Get all curtain sessions in this collection with full details.
         """
         collection = self.get_object()
-        if request.user.is_authenticated and request.user == collection.owner:
+        is_owner = request.user.is_authenticated and (request.user == collection.owner or request.user.is_staff)
+        if not collection.enable and not is_owner:
+            return Response(
+                data={"error": "Collection not found"},
+                status=status.HTTP_404_NOT_FOUND
+            )
+        if is_owner:
             curtains = collection.curtains.all()
         else:
             curtains = collection.curtains.filter(enable=True)
 
-        serializer = CurtainSerializer(curtains, many=True)
+        serializer = CurtainSerializer(curtains, many=True, context={"request": request})
         return Response(
             data={"collection_id": collection.id, "collection_name": collection.name, "curtains": serializer.data},
             status=status.HTTP_200_OK
