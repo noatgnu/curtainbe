@@ -931,3 +931,21 @@ class SecurityRegressionTests(TestCase):
             format='multipart',
         )
         self.assertEqual(res.status_code, status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+
+    def test_unauthenticated_returns_401_and_jwt_ignores_admin_session_csrf(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+        # Unauthenticated request to IsAuthenticated view returns 401 (not 403)
+        res_unauth = self.client.post(reverse('user'))
+        self.assertEqual(res_unauth.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Even when an admin session cookie is present in the browser, Bearer JWT works cross-origin without CSRF 403
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        csrf_client.force_login(self.staff)
+        jwt_token = str(AccessToken.for_user(self.owner))
+        res_jwt = csrf_client.post(
+            reverse('user'),
+            HTTP_AUTHORIZATION=f'Bearer {jwt_token}',
+            HTTP_ORIGIN='https://curtain.proteo.info',
+        )
+        self.assertEqual(res_jwt.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_jwt.data['username'], self.owner.username)

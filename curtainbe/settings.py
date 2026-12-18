@@ -162,9 +162,8 @@ REST_FRAMEWORK = {
         'django_filters.rest_framework.DjangoFilterBackend'
     ],
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.SessionAuthentication',
-        'curtain.authentication.APIKeyAuthentication',
         'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'curtain.authentication.APIKeyAuthentication',
     ],
     'DEFAULT_PARSER_CLASSES': [
         'rest_framework.parsers.JSONParser',
@@ -192,9 +191,11 @@ REST_FRAMEWORK = {
 
 # Django CORS Headers
 CORS_ALLOW_ALL_ORIGINS = False
-CORS_ALLOW_CREDENTIALS = os.environ.get("CORS_ALLOW_CREDENTIALS", "False") == "True"
+CORS_ALLOW_CREDENTIALS = os.environ.get("CORS_ALLOW_CREDENTIALS", "True") == "True"
 CORS_ALLOWED_ORIGINS = [
-    "http://localhost:4200",
+    o.strip()
+    for o in os.environ.get("DJANGO_CORS_WHITELIST", "http://localhost:4200").split(",")
+    if o.strip()
 ]
 CORS_EXPOSED_HEADERS = []
 CORS_ALLOW_HEADERS = [

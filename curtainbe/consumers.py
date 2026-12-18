@@ -89,7 +89,7 @@ class JobConsumer(AsyncWebsocketConsumer):
             await self.close(code=4401)
             return
 
-        if len(self.session_id) < 16 and not (user and user.is_authenticated):
+        if len(self.session_id) < 6 and not (user and user.is_authenticated):
             await self.close(code=4403)
             return
 
