@@ -10,9 +10,11 @@ import django_rq
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.contrib.auth.models import update_last_login
+from django.core.cache import cache
 from django.db.models import Count
 from django.db.models.functions import TruncDay, TruncWeek
 from django.http import FileResponse, Http404
+from django.utils import timezone
 from rest_framework import status, serializers
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.views import APIView
@@ -281,25 +283,24 @@ class KinaseLibraryProxyView(APIView):
     A proxy view to the external Kinase Library API for scoring sequences.
     """
     permission_classes = (AllowAny,)
-    # user can get this view without being authenticated
+    MAX_SEQUENCE_LENGTH = 200
 
     def get(self, request, format=None):
-        # check if the request contains the sequence
-        if request.query_params['sequence']:
-            # index of s/t/y in the sequence case sensitive
-            letters = ['s', 't', 'y']
-            if not any(letter in request.query_params['sequence'].lower() for letter in letters):
-                return Response(status=status.HTTP_400_BAD_REQUEST)
-            for letter in letters:
-                pos = str.find(request.query_params['sequence'], letter)
-                if pos != -1:
-                    s = kl.Substrate(request.query_params['sequence'], phos_pos=pos+1)
-                    #res = requests.get(f"https://kinase-library.phosphosite.org/api/scorer/score-site/{request.query_params['sequence']}/")
-                    res = s.predict()
-                    res = res.reset_index()
-                    data = res.to_dict("records")
-                    return Response(data=data)
-        # if the request does not contain the sequence, return a 400 error
+        sequence = request.query_params.get('sequence', '')
+        if not sequence or len(sequence) > self.MAX_SEQUENCE_LENGTH or not re.fullmatch(r'[A-Za-z]+', sequence):
+            return Response(data={"error": "Invalid sequence parameter."}, status=status.HTTP_400_BAD_REQUEST)
+
+        letters = ['s', 't', 'y']
+        if not any(letter in sequence.lower() for letter in letters):
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        for letter in letters:
+            pos = str.find(sequence, letter)
+            if pos != -1:
+                s = kl.Substrate(sequence, phos_pos=pos+1)
+                res = s.predict()
+                res = res.reset_index()
+                data = res.to_dict("records")
+                return Response(data=data)
         return Response(status=status.HTTP_400_BAD_REQUEST)
 
 # View for getting Curtain download stats
@@ -308,12 +309,13 @@ class DownloadStatsView(APIView):
     View to get the total number of Curtain downloads.
     """
     permission_classes = (AllowAny,)
-    # user can get this view without being authenticated
 
     def get(self, request, format=None):
-        # get the number of downloads
-        # this is done by filtering the django_request table for requests that match the download url
-        download_stats = Request.objects.filter(path__regex="\/curtain\/[a-z0-9\-]+\/download\/\w*").count()
+        cache_key = "curtain:stats:download_total"
+        download_stats = cache.get(cache_key)
+        if download_stats is None:
+            download_stats = Request.objects.filter(path__regex=r"/curtain/[a-z0-9\-]+/download/\w*").count()
+            cache.set(cache_key, download_stats, timeout=300)
         return Response(data={
             "download": download_stats
         })
@@ -324,17 +326,27 @@ class StatsView(APIView):
     including downloads and creations per day and per week.
     """
     permission_classes = (AllowAny,)
+    MAX_DAYS = 365
 
     def get(self, request, last_n_days, format=None):
-        # get the number of downloads request per day
-        # this is done by filtering the django_request table for requests that match the download url and truncate the time field to date
+        if last_n_days < 1 or last_n_days > self.MAX_DAYS:
+            return Response(
+                data={"error": f"last_n_days must be between 1 and {self.MAX_DAYS}."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
-        download_stats = Request.objects.filter(path__regex="\/curtain\/[a-z0-9\-]+\/download\/\w*", time__gte=datetime.now()-timedelta(days=last_n_days))
+        cache_key = f"curtain:stats:summary:{last_n_days}"
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response(data=cached)
+
+        cutoff = timezone.now() - timedelta(days=last_n_days)
+        download_stats = Request.objects.filter(path__regex=r"/curtain/[a-z0-9\-]+/download/\w*", time__gte=cutoff)
         download_per_day = (download_stats.annotate(date=TruncDay('time')).values('date').annotate(downloads=Count("response")))
         result = []
         for i in download_per_day:
             result.append({"date": i["date"].strftime("%Y-%m-%d"), "downloads": i["downloads"]})
-        curtain_stats = Curtain.objects.filter(created__gte=datetime.now()-timedelta(days=last_n_days))
+        curtain_stats = Curtain.objects.filter(created__gte=cutoff)
         created_per_day = (curtain_stats.annotate(date=TruncDay('created')).values('date').annotate(count=Count("id")))
         result2 = []
         for i in created_per_day:
@@ -348,12 +360,14 @@ class StatsView(APIView):
         for i in created_per_week:
             result4.append({"date": i["date"].strftime("%Y-%m-%d"), "count": i["count"]})
 
-        return Response(data={
+        payload = {
             "session_download_per_day": result,
             "session_created_per_day": result2,
             "session_download_per_week": result3,
             "session_created_per_week": result4
-        })
+        }
+        cache.set(cache_key, payload, timeout=300)
+        return Response(data=payload)
 
 class InteractomeAtlasProxyView(APIView):
     """
@@ -416,16 +430,30 @@ class PrimitiveStatsTestView(APIView):
     A view to perform a primitive statistical t-test on provided data.
     """
     permission_classes = (AllowAny,)
+    MAX_GROUP_SIZE = 100000
 
     def post(self, request, format=None):
-        test_type = request.data["type"]
-        test_data = request.data["data"]
-        if test_type == "t-test":
-            x = ttest_ind(test_data[0], test_data[1])
+        test_type = request.data.get("type")
+        test_data = request.data.get("data")
+        if (
+            test_type == "t-test"
+            and isinstance(test_data, list)
+            and len(test_data) == 2
+            and isinstance(test_data[0], list)
+            and isinstance(test_data[1], list)
+        ):
+            if len(test_data[0]) > self.MAX_GROUP_SIZE or len(test_data[1]) > self.MAX_GROUP_SIZE:
+                return Response(
+                    data={"error": f"Each group may contain at most {self.MAX_GROUP_SIZE} values."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            try:
+                x = ttest_ind(test_data[0], test_data[1])
+            except (TypeError, ValueError):
+                return Response(status=status.HTTP_400_BAD_REQUEST)
             return Response(data={
                 "test_statistic": x.statistic, "p_value": x.pvalue, "degrees_of_freedom": x.df
             })
-        print(test_type, test_data)
         return Response(status=status.HTTP_400_BAD_REQUEST)
 
 class CompareSessionView(APIView):

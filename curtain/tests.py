@@ -14,7 +14,7 @@ from datetime import timedelta
 from django.utils import timezone
 from curtain.models import ExtraProperties, SocialPlatform, UserPublicKey, Curtain, CurtainCollection, DataCite, LastAccess, \
     DataFilterList, KinaseLibraryModel, UserAPIKey, DataAESEncryptionFactors, PermanentLinkRequest, CurtainAccessToken
-from curtain.admin import DataCiteAdmin
+from curtain.admin import DataCiteAdmin, CurtainAdmin, _csv_safe
 from curtain.datacite_form import clean_datacite_form_data, DEFAULT_PUBLISHER, DEFAULT_TYPES
 from curtainbe import settings
 
@@ -547,7 +547,9 @@ class SecurityRegressionTests(TestCase):
         self.client.force_authenticate(user=None)
         dl_res = self.client.get(f'/curtain/{self.private_curtain.link_id}/download/token={share_token}/')
         self.assertEqual(dl_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(dl_res.data, {'secret': True})
+        import json
+        body = json.loads(b''.join(dl_res.streaming_content))
+        self.assertEqual(body, {'secret': True})
 
         # Share token cannot be used to overwrite encryption factors
         set_ef_url = reverse('curtain-set-encryption-factors', kwargs={'link_id': self.private_curtain.link_id})
@@ -849,3 +851,83 @@ class SecurityRegressionTests(TestCase):
         res_owner = self.client.get(url)
         self.assertEqual(res_owner.status_code, status.HTTP_200_OK)
         self.assertEqual(res_owner.data, {'secret': 'data'})
+
+    # --- 9. Medium/Low: Django Admin XSS, GET CSRF, Permissions, CSV Injection ---
+
+    def test_admin_owner_list_escapes_html_xss(self):
+        xss_user = User.objects.create_user(username='<img src=x onerror=alert(1)>', password='x')
+        self.private_curtain.owners.add(xss_user)
+        curtain_admin = CurtainAdmin(model=Curtain, admin_site=AdminSite())
+        rendered = curtain_admin.owner_list(self.private_curtain)
+        self.assertNotIn('<img', rendered)
+        self.assertIn('&lt;img', rendered)
+
+    def test_admin_quick_action_requires_post_and_change_permission(self):
+        # Staff without change_curtain permission
+        self.client.force_login(self.staff)
+        quick_url = reverse('admin:curtain_curtain_quick_action')
+
+        # GET must be rejected with 405 Method Not Allowed (prevents GET CSRF)
+        res_get = self.client.get(f'{quick_url}?id={self.private_curtain.pk}&action=enable')
+        self.assertEqual(res_get.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.private_curtain.refresh_from_db()
+        self.assertFalse(self.private_curtain.enable)
+
+        # POST without curtain.change_curtain permission rejected with 403
+        res_post_no_perm = self.client.post(f'{quick_url}?id={self.private_curtain.pk}&action=enable')
+        self.assertEqual(res_post_no_perm.status_code, status.HTTP_403_FORBIDDEN)
+        self.private_curtain.refresh_from_db()
+        self.assertFalse(self.private_curtain.enable)
+
+        # Superuser POST succeeds
+        superuser = User.objects.create_superuser(username='rootadmin', email='r@example.com', password='StrongPassword123!')
+        self.client.force_login(superuser)
+        res_post_ok = self.client.post(f'{quick_url}?id={self.private_curtain.pk}&action=enable')
+        self.assertEqual(res_post_ok.status_code, status.HTTP_302_FOUND)
+        self.private_curtain.refresh_from_db()
+        self.assertTrue(self.private_curtain.enable)
+
+    def test_admin_maintenance_and_purge_require_delete_permission(self):
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.get(reverse('admin:curtain_curtain_maintenance')).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.get(reverse('admin:curtain_lastaccess_purge')).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.get(reverse('admin:request_request_purge')).status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_admin_csv_export_neutralizes_formula_injection(self):
+        self.assertEqual(_csv_safe('=CMD|" /C calc"!A0'), "'=CMD|\" /C calc\"!A0")
+        self.assertEqual(_csv_safe('+1+1'), "'+1+1")
+        self.assertEqual(_csv_safe('-2+3'), "'-2+3")
+        self.assertEqual(_csv_safe('@SUM(A1:A2)'), "'@SUM(A1:A2)")
+        self.assertEqual(_csv_safe('Normal Title'), 'Normal Title')
+
+    # --- 10. Medium/Low: DoS bounds & upload size limits ---
+
+    def test_stats_kinase_and_primitive_ttest_input_bounds(self):
+        # StatsView clamps days to 1..365
+        self.assertEqual(self.client.get(reverse('stats_summary', kwargs={'last_n_days': 0})).status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.get(reverse('stats_summary', kwargs={'last_n_days': 9999})).status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.get(reverse('stats_summary', kwargs={'last_n_days': 7})).status_code, status.HTTP_200_OK)
+
+        # KinaseLibraryProxyView validates missing, non-alpha, and oversized sequences
+        kinase_url = reverse('kinase_library_proxy')
+        self.assertEqual(self.client.get(kinase_url).status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.get(kinase_url, {'sequence': 'A' * 201}).status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.get(kinase_url, {'sequence': 'AAA123!'}).status_code, status.HTTP_400_BAD_REQUEST)
+
+        # PrimitiveStatsTestView rejects malformed / oversized input cleanly
+        ttest_url = reverse('primitive_stats_test')
+        self.assertEqual(self.client.post(ttest_url, {}, format='json').status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            self.client.post(ttest_url, {'type': 't-test', 'data': [[1, 2, 3], [4, 5, 6]]}, format='json').status_code,
+            status.HTTP_200_OK,
+        )
+
+    @override_settings(CURTAIN_MAX_UPLOAD_BYTES=10)
+    def test_curtain_direct_upload_enforces_max_size(self):
+        self.client.force_authenticate(user=self.owner)
+        res = self.client.post(
+            reverse('curtain-list'),
+            {'file': SimpleUploadedFile('big.json', b'{"data": "more than 10 bytes"}')},
+            format='multipart',
+        )
+        self.assertEqual(res.status_code, status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)

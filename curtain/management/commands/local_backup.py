@@ -12,12 +12,18 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         current_time = timezone.now()
+        backup_dir = os.environ.get("BACKUP_DIR", "/app/backups")
+        os.makedirs(backup_dir, exist_ok=True)
+        backup_path = os.path.join(
+            backup_dir,
+            f"db_backup_{current_time.strftime('%Y%m%d_%H%M%S')}.sql.gz",
+        )
         logging.log(
             logging.INFO,
             f"Starting backup at {current_time.strftime('%Y-%m-%d %H:%M:%S')}"
         )
         subprocess.run(
-            ["python", "manage.py", "dbbackup", "--compress", "-O", f"/backups/db_backup_{current_time.strftime('%Y%m%d_%H%M%S')}.sql.gz"],
+            ["python", "manage.py", "dbbackup", "--compress", "-O", backup_path],
             check=True
         )
         logging.log(

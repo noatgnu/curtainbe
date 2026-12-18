@@ -10,11 +10,12 @@ from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.contrib.auth.models import User
 from request.models import Request
 from django import forms
+from django.core.exceptions import PermissionDenied
 from django.forms import formset_factory
-from django.utils.html import format_html
+from django.utils.html import format_html, format_html_join
 from django.urls import path, reverse
-from django.shortcuts import render, redirect
-from django.http import HttpResponse
+from django.shortcuts import render, redirect, get_object_or_404
+from django.http import HttpResponse, HttpResponseNotAllowed
 from django.utils.safestring import mark_safe
 from django.contrib.sites.shortcuts import get_current_site
 from django.db import models, transaction
@@ -29,6 +30,23 @@ from .models import (
     DataHash, LastAccess, Announcement, PermanentLinkRequest, CurtainCollection
 )
 from django.conf import settings
+
+
+_CSV_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+def _csv_safe(value):
+    """Neutralize spreadsheet formula injection when exporting CSV cells."""
+    if value is None:
+        return ''
+    text = str(value)
+    if text and text.lstrip(' ')[0:1] in _CSV_FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
+
+def _parse_int_ids(raw_ids: str):
+    return [int(i) for i in (raw_ids or '').split(',') if i.strip().isdigit()]
 
 
 class BatchAddOwnerForm(forms.Form):
@@ -381,16 +399,17 @@ class CurtainAdmin(admin.ModelAdmin):
     link_id_short.short_description = 'Link ID'
 
     def owner_list(self, obj):
-        owners = obj.owners.all()[:3]
+        owners = list(obj.owners.all()[:3])
         if owners:
-            links = []
-            for owner in owners:
-                url = reverse('admin:auth_user_change', args=[owner.id])
-                links.append(f'<a href="{url}">{owner.username}</a>')
-            result = ', '.join(links)
-            if obj.owners.count() > 3:
-                result += f' (+{obj.owners.count() - 3})'
-            return format_html(result)
+            links = format_html_join(
+                ', ',
+                '<a href="{}">{}</a>',
+                ((reverse('admin:auth_user_change', args=[owner.id]), owner.username) for owner in owners),
+            )
+            total = obj.owners.count()
+            if total > 3:
+                return format_html('{} (+{})', links, total - 3)
+            return links
         return 'None'
     owner_list.short_description = 'Owners'
 
@@ -420,7 +439,9 @@ class CurtainAdmin(admin.ModelAdmin):
     batch_add_owner.short_description = "Add owner to selected curtains"
 
     def batch_add_owner_view(self, request):
-        ids = request.GET.get('ids', '').split(',')
+        if not self.has_change_permission(request):
+            raise PermissionDenied
+        ids = _parse_int_ids(request.GET.get('ids', ''))
         curtains = Curtain.objects.filter(pk__in=ids)
 
         if request.method == 'POST':
@@ -452,7 +473,9 @@ class CurtainAdmin(admin.ModelAdmin):
     batch_add_to_collection.short_description = "Add selected curtains to collection"
 
     def batch_add_to_collection_view(self, request):
-        ids = request.GET.get('ids', '').split(',')
+        if not request.user.has_perm('curtain.change_curtaincollection'):
+            raise PermissionDenied
+        ids = _parse_int_ids(request.GET.get('ids', ''))
         curtains = Curtain.objects.filter(pk__in=ids)
 
         if request.method == 'POST':
@@ -491,14 +514,34 @@ class CurtainAdmin(admin.ModelAdmin):
     permanent_badge.short_description = 'Type'
 
     def quick_actions(self, obj):
-        actions = []
+        quick_url = reverse("admin:curtain_curtain_quick_action")
+        buttons = []
         if not obj.permanent:
-            actions.append(f'<a href="{reverse("admin:curtain_curtain_quick_action")}?id={obj.pk}&action=make_permanent" title="Make Permanent" style="margin-right:5px;">&#9733;</a>')
+            buttons.append((
+                f"{quick_url}?id={obj.pk}&action=make_permanent",
+                "Make Permanent",
+                "background:none;border:none;cursor:pointer;padding:0;margin-right:5px;",
+                "\u2605",
+            ))
         if obj.enable:
-            actions.append(f'<a href="{reverse("admin:curtain_curtain_quick_action")}?id={obj.pk}&action=disable" title="Disable" style="color:red;">&#10007;</a>')
+            buttons.append((
+                f"{quick_url}?id={obj.pk}&action=disable",
+                "Disable",
+                "background:none;border:none;cursor:pointer;padding:0;color:red;",
+                "\u2717",
+            ))
         else:
-            actions.append(f'<a href="{reverse("admin:curtain_curtain_quick_action")}?id={obj.pk}&action=enable" title="Enable" style="color:green;">&#10003;</a>')
-        return format_html(' '.join(actions))
+            buttons.append((
+                f"{quick_url}?id={obj.pk}&action=enable",
+                "Enable",
+                "background:none;border:none;cursor:pointer;padding:0;color:green;",
+                "\u2713",
+            ))
+        return format_html_join(
+            ' ',
+            '<button type="submit" formaction="{}" formmethod="post" title="{}" style="{}">{}</button>',
+            buttons,
+        )
     quick_actions.short_description = 'Actions'
 
     def get_urls(self):
@@ -514,9 +557,13 @@ class CurtainAdmin(admin.ModelAdmin):
         return custom_urls + urls
 
     def quick_action_view(self, request):
-        curtain_id = request.GET.get('id')
-        action = request.GET.get('action')
-        curtain = Curtain.objects.get(pk=curtain_id)
+        if request.method != 'POST':
+            return HttpResponseNotAllowed(['POST'])
+        curtain_id = request.POST.get('id') or request.GET.get('id')
+        action = request.POST.get('action') or request.GET.get('action')
+        curtain = get_object_or_404(Curtain, pk=curtain_id)
+        if not self.has_change_permission(request, curtain):
+            raise PermissionDenied
 
         if action == 'enable':
             curtain.enable = True
@@ -583,15 +630,15 @@ class CurtainAdmin(admin.ModelAdmin):
         for curtain in queryset:
             owners = ', '.join([o.username for o in curtain.owners.all()])
             writer.writerow([
-                curtain.link_id,
-                curtain.name,
-                curtain.curtain_type,
+                _csv_safe(curtain.link_id),
+                _csv_safe(curtain.name),
+                _csv_safe(curtain.curtain_type),
                 curtain.created.strftime('%Y-%m-%d %H:%M:%S'),
                 curtain.enable,
                 curtain.permanent,
                 curtain.is_expired,
-                owners,
-                curtain.description[:100] if curtain.description else ''
+                _csv_safe(owners),
+                _csv_safe(curtain.description[:100] if curtain.description else ''),
             ])
         return response
     export_to_csv.short_description = "Export selected to CSV"
@@ -602,6 +649,8 @@ class CurtainAdmin(admin.ModelAdmin):
     duplicate_curtain.short_description = "Duplicate selected curtains (settings only)"
 
     def export_csv_view(self, request):
+        if not self.has_view_permission(request):
+            raise PermissionDenied
         response = HttpResponse(content_type='text/csv')
         response['Content-Disposition'] = 'attachment; filename="all_curtains_export.csv"'
         writer = csv.writer(response)
@@ -609,19 +658,21 @@ class CurtainAdmin(admin.ModelAdmin):
         for curtain in Curtain.objects.all().prefetch_related('owners'):
             owners = ', '.join([o.username for o in curtain.owners.all()])
             writer.writerow([
-                curtain.link_id,
-                curtain.name,
-                curtain.curtain_type,
+                _csv_safe(curtain.link_id),
+                _csv_safe(curtain.name),
+                _csv_safe(curtain.curtain_type),
                 curtain.created.strftime('%Y-%m-%d %H:%M:%S'),
                 curtain.enable,
                 curtain.permanent,
                 curtain.is_expired,
-                owners,
-                curtain.description[:100] if curtain.description else ''
+                _csv_safe(owners),
+                _csv_safe(curtain.description[:100] if curtain.description else ''),
             ])
         return response
 
     def maintenance_view(self, request):
+        if not self.has_delete_permission(request):
+            raise PermissionDenied
 
         if request.method == 'POST':
             action = request.POST.get('action')
@@ -669,7 +720,9 @@ class CurtainAdmin(admin.ModelAdmin):
         return render(request, 'admin/curtain/maintenance.html', context)
 
     def duplicate_curtain_view(self, request):
-        ids = request.GET.get('ids', '').split(',')
+        if not self.has_add_permission(request):
+            raise PermissionDenied
+        ids = _parse_int_ids(request.GET.get('ids', ''))
         curtains = Curtain.objects.filter(pk__in=ids)
 
         if request.method == 'POST':
@@ -911,6 +964,8 @@ class LastAccessAdmin(admin.ModelAdmin):
         return custom_urls + urls
 
     def purge_view(self, request):
+        if not self.has_delete_permission(request):
+            raise PermissionDenied
 
         if request.method == 'POST':
             action = request.POST.get('action')
@@ -1575,14 +1630,16 @@ class CurtainCollectionAdmin(admin.ModelAdmin):
         return super().change_view(request, object_id, form_url, extra_context=extra_context)
 
     def manage_curtains_view(self, request, collection_id):
-        collection = CurtainCollection.objects.get(pk=collection_id)
+        collection = get_object_or_404(CurtainCollection, pk=collection_id)
+        if not (self.has_change_permission(request, collection) and request.user.has_perm('curtain.change_curtain')):
+            raise PermissionDenied
         curtains = collection.curtains.all().order_by('-created')
 
         if request.method == 'POST':
             curtain_id = request.POST.get('curtain_id')
             action = request.POST.get('action')
             if curtain_id and action:
-                curtain = Curtain.objects.get(pk=curtain_id)
+                curtain = get_object_or_404(collection.curtains, pk=curtain_id)
                 if action == 'enable':
                     curtain.enable = True
                 elif action == 'disable':
@@ -1632,7 +1689,9 @@ class CurtainCollectionAdmin(admin.ModelAdmin):
     clone_collection.short_description = "Clone selected collections"
 
     def clone_collection_view(self, request):
-        ids = request.GET.get('ids', '').split(',')
+        if not self.has_add_permission(request):
+            raise PermissionDenied
+        ids = _parse_int_ids(request.GET.get('ids', ''))
         collections = CurtainCollection.objects.filter(pk__in=ids)
 
         if request.method == 'POST':
@@ -1728,6 +1787,8 @@ class RequestAdmin(admin.ModelAdmin):
         return custom_urls + urls
 
     def purge_view(self, request):
+        if not self.has_delete_permission(request):
+            raise PermissionDenied
 
         if request.method == 'POST':
             action = request.POST.get('action')

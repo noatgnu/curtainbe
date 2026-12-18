@@ -11,12 +11,14 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 from datacite import schema45, DataCiteRESTClient
+from django.conf import settings as django_settings
 from django.contrib.admin.templatetags.admin_list import pagination
 from django.core.files.base import File as djangoFile
 from django.contrib.auth.models import User, AnonymousUser
 from django.core.signing import TimestampSigner
 from django.db.models import Q, Count, OuterRef, Subquery, Prefetch, F, DateTimeField, ExpressionWrapper
 from django.db.models.functions import Coalesce
+from django.http import FileResponse
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.crypto import get_random_string
@@ -252,12 +254,8 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
         if settings.STORAGES["default"]["BACKEND"] == "storages.backends.gcloud.GoogleCloudStorage" or settings.STORAGES["default"]["BACKEND"] == "storages.backends.s3boto3.S3Boto3Storage":
             return Response(data={"url": c.file.url}, status=status.HTTP_200_OK)
         elif settings.STORAGES["default"]["BACKEND"] == "django.core.files.storage.FileSystemStorage":
-            # read the file as json and return it
             try:
-                with open(c.file.path, "rb") as f:
-                    data = json.load(f)
-                response = Response(data=data, status=status.HTTP_200_OK)
-                return response
+                return FileResponse(open(c.file.path, "rb"), content_type="application/json")
             except FileNotFoundError:
                 return Response(status=status.HTTP_404_NOT_FOUND)
 
@@ -332,9 +330,22 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
             extra.curtain_link_limit_exceed = False
         extra.save()
 
+    def _validate_upload_size(self, uploaded_file):
+        max_bytes = getattr(django_settings, "CURTAIN_MAX_UPLOAD_BYTES", 250 * 1024 * 1024)
+        file_size = getattr(uploaded_file, "size", None)
+        if max_bytes and file_size is not None and file_size > max_bytes:
+            return Response(
+                data={"error": f"Uploaded file exceeds maximum allowed size ({max_bytes} bytes)."},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            )
+        return None
+
     def create(self, request, **kwargs):
         if "file" not in self.request.data:
             return Response(data={"error": "'file' is required"}, status=status.HTTP_400_BAD_REQUEST)
+        size_err = self._validate_upload_size(self.request.data["file"])
+        if size_err is not None:
+            return size_err
         c = Curtain(permanent=False)
         factors = self.encrypt_data(c)
         if "description" in self.request.data:
@@ -380,6 +391,9 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
         """
         if "file" not in self.request.data:
             return Response(data={"error": "'file' is required"}, status=status.HTTP_400_BAD_REQUEST)
+        size_err = self._validate_upload_size(self.request.data["file"])
+        if size_err is not None:
+            return size_err
         c = Curtain(permanent=False)
         if "description" in self.request.data:
             c.description = self.request.data["description"]
@@ -496,6 +510,9 @@ class CurtainViewSet(FiltersMixin, viewsets.ModelViewSet):
         except ValueError as e:
             return Response(status=status.HTTP_400_BAD_REQUEST)
         if "file" in self.request.data:
+            size_err = self._validate_upload_size(self.request.data["file"])
+            if size_err is not None:
+                return size_err
             c.file.save(str(c.link_id) + ".json", djangoFile(self.request.data["file"]))
         if "description" in self.request.data:
             c.description = self.request.data["description"]

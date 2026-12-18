@@ -57,9 +57,10 @@ INSTALLED_APPS = [
     'dbbackup',
     'storages',
     'django_rq',
-    'django_extensions',
-    'drf_chunked_upload'
+    'drf_chunked_upload',
 ]
+if WORKING_ENV != "PRODUCTION":
+    INSTALLED_APPS.append('django_extensions')
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
@@ -480,6 +481,7 @@ SITE_DOMAIN = os.environ.get("SITE_DOMAIN", "")
 DRF_CHUNKED_UPLOAD_PATH = "chunked_uploads"
 DRF_CHUNKED_UPLOAD_ABSTRACT_MODEL = False
 DRF_CHUNKED_UPLOAD_MAX_BYTES = 1024 * 1024 * 1024 * 2
+CURTAIN_MAX_UPLOAD_BYTES = int(os.environ.get("CURTAIN_MAX_UPLOAD_BYTES", str(250 * 1024 * 1024)))
 DRF_CHUNKED_UPLOAD_USER_RESTRICTED = True
 DRF_CHUNKED_UPLOAD_COMPLETE_EXT = ".done"
 DRF_CHUNKED_UPLOAD_INCOMPLETE_EXT = ".part"

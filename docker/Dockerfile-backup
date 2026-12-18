@@ -4,33 +4,33 @@ ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ENV SUPERCRONIC_VERSION=v0.2.33
 
-RUN curl https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor | tee /etc/apt/trusted.gpg.d/apt.postgresql.org.gpg > /dev/null
-RUN sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
-RUN apt-key adv --keyserver keyserver.ubuntu.com --recv-keys 7FCC7D46ACCC4CF8
-RUN apt-get update
-RUN apt-get -y install postgresql-client-15 cron
+RUN curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-archive-keyring.gpg && \
+    echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends postgresql-client-15 && \
+    rm -rf /var/lib/apt/lists/*
+
 RUN export SUPERCRONIC_URL="https://github.com/aptible/supercronic/releases/download/${SUPERCRONIC_VERSION}/supercronic-linux-amd64" && \
     export SUPERCRONIC="supercronic-linux-amd64" && \
     curl -fsSLO "$SUPERCRONIC_URL" && \
     chmod +x "$SUPERCRONIC" && \
     mv "$SUPERCRONIC" "/usr/local/bin/supercronic"
 
-# Set working directory
+RUN useradd --create-home --shell /bin/bash appuser
+
 WORKDIR /app
 
-# Copy requirements and Django application
 COPY requirements.txt /app/
-RUN pip install -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy the entire application
 COPY . /app/
+RUN mkdir -p /app/backups /backups && \
+    chown -R appuser:appuser /app /backups
 
-# Create backup directory
-RUN mkdir -p /app/backups
-
-# Set environment variables for Django
 ENV DJANGO_SETTINGS_MODULE=curtainbe.settings
 ENV PYTHONPATH=/app
+ENV BACKUP_DIR=/app/backups
 
-# Use supercronic to run the cron file
+USER appuser
+
 CMD ["/usr/local/bin/supercronic", "/app/cron"]

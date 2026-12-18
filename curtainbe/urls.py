@@ -50,7 +50,6 @@ urlpatterns = [
     path('', include(router.urls)),
     path('token/', CustomTokenObtainPairView.as_view(), name='token_obtain_pair'),
     path('token/refresh/', ThrottledTokenRefreshView.as_view(), name='token_refresh'),
-    path('api-auth/', include('rest_framework.urls', namespace='rest_framework')),
     path('logout/', LogoutView.as_view(), name='auth_logout'),
     path('user/', UserView.as_view(), name="user"),
     path('site-properties/', SitePropertiesView.as_view(), name="site_properties"),
@@ -71,4 +70,5 @@ urlpatterns = [
 ]
 
 if settings.DEBUG:
+    urlpatterns += [path('api-auth/', include('rest_framework.urls', namespace='rest_framework'))]
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
