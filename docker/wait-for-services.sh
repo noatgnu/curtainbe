@@ -73,11 +73,29 @@ if [ $$ -eq 1 ]; then
     done
   fi
 
+  # Fix ownership on runtime-mounted persistent volumes (e.g. CapRover /app/media)
+  if [ "$(id -u)" -eq 0 ] && id appuser >/dev/null 2>&1; then
+    for dir in /app/media /app/backup /app/backups /app/temp_uploads; do
+      if [ -d "$dir" ]; then
+        chown -R appuser:appuser "$dir" || true
+      fi
+    done
+  fi
+
   echo "Running database migrations..." >&2
-  python manage.py migrate --noinput
+  if [ "$(id -u)" -eq 0 ] && command -v gosu >/dev/null 2>&1 && id appuser >/dev/null 2>&1; then
+    gosu appuser python manage.py migrate --noinput
+  else
+    python manage.py migrate --noinput
+  fi
   echo "✓ Migrations complete" >&2
 
   echo "✓ All services ready - starting application" >&2
+fi
+
+# Drop privileges to non-root appuser before executing the application command
+if [ "$(id -u)" -eq 0 ] && command -v gosu >/dev/null 2>&1 && id appuser >/dev/null 2>&1; then
+  exec gosu appuser "$@"
 fi
 
 # Execute the command

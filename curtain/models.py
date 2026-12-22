@@ -247,6 +247,8 @@ class DataCite(models.Model):
         ordering = ["-updated"]
 
     def send_notification(self):
+        if not self.contact_email or not getattr(settings, "NOTIFICATION_EMAIL_FROM", ""):
+            return
         send_mail(
             'Curtain Data Cite Notification',
             f'Your data cite request has been processed and the status of {self.doi} is now {self.status}.',
@@ -296,18 +298,16 @@ class DataCite(models.Model):
             file_url = None
 
         form_data = self.form_data or {}
-        if "alternateIdentifiers" not in form_data:
-            form_data["alternateIdentifiers"] = []
-        else:
-            form_data["alternateIdentifiers"] = [
-                ident for ident in form_data["alternateIdentifiers"]
-                if ident.get("alternateIdentifierType") not in [
-                    "Curtain Main Session Data", 
-                    "Direct data access URL",
-                    "Curtain Alternative Session Data",
-                    "Curtain Collection Metadata"
-                ]
+        existing_alt_ids = form_data.get("alternateIdentifiers") or []
+        form_data["alternateIdentifiers"] = [
+            ident for ident in existing_alt_ids
+            if isinstance(ident, dict) and ident.get("alternateIdentifierType") not in [
+                "Curtain Main Session Data",
+                "Direct data access URL",
+                "Curtain Alternative Session Data",
+                "Curtain Collection Metadata"
             ]
+        ]
 
         if file_url:
             identifier_type = "Curtain Main Session Data" if self.collection else "Direct data access URL"

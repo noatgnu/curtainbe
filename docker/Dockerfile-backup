@@ -7,7 +7,7 @@ ENV SUPERCRONIC_VERSION=v0.2.33
 RUN curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-archive-keyring.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list && \
     apt-get update && \
-    apt-get install -y --no-install-recommends postgresql-client-15 && \
+    apt-get install -y --no-install-recommends postgresql-client-15 gosu && \
     rm -rf /var/lib/apt/lists/*
 
 RUN export SUPERCRONIC_URL="https://github.com/aptible/supercronic/releases/download/${SUPERCRONIC_VERSION}/supercronic-linux-amd64" && \
@@ -31,6 +31,4 @@ ENV DJANGO_SETTINGS_MODULE=curtainbe.settings
 ENV PYTHONPATH=/app
 ENV BACKUP_DIR=/app/backups
 
-USER appuser
-
-CMD ["/usr/local/bin/supercronic", "/app/cron"]
+CMD ["sh", "-c", "chown -R appuser:appuser /app/backups /backups 2>/dev/null || true; exec gosu appuser /usr/local/bin/supercronic /app/cron"]

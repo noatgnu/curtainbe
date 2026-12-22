@@ -5,7 +5,7 @@ ENV PYTHONUNBUFFERED=1
 RUN curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-archive-keyring.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list && \
     apt-get update && \
-    apt-get install -y --no-install-recommends postgresql-client redis-tools && \
+    apt-get install -y --no-install-recommends postgresql-client redis-tools gosu && \
     rm -rf /var/lib/apt/lists/*
 
 RUN useradd --create-home --shell /bin/bash appuser
@@ -20,8 +20,6 @@ RUN mkdir -p /app/media /app/backup /app/temp_uploads && \
 
 COPY docker/wait-for-services.sh /wait-for-services.sh
 RUN chmod +x /wait-for-services.sh
-
-USER appuser
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
   CMD python -c "import django_rq; django_rq.get_connection().ping()" || exit 1

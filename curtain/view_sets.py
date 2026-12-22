@@ -920,7 +920,7 @@ class DataCiteViewSets(viewsets.ModelViewSet):
                                 status=status.HTTP_400_BAD_REQUEST
                             )
                         try:
-                            cleaned = clean_datacite_form_data(dict(data_cite.form_data))
+                            cleaned = clean_datacite_form_data(dict(data_cite.form_data or {}))
                             data_cite.form_data = cleaned
                             publish_payload = dict(cleaned)
                             publish_payload["event"] = "publish"
@@ -936,7 +936,10 @@ class DataCiteViewSets(viewsets.ModelViewSet):
                         if data_cite.collection:
                             data_cite.collection.curtains.filter(permanent=False).update(permanent=True)
                     data_cite.save()
-                    data_cite.send_notification()
+                    try:
+                        data_cite.send_notification()
+                    except Exception:
+                        logging.getLogger(__name__).exception("Failed to send DataCite notification email")
                     return Response(data=DataCiteSerializer(data_cite, many=False).data,status=status.HTTP_200_OK)
         return Response(status=status.HTTP_400_BAD_REQUEST)
 

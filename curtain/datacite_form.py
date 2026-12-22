@@ -119,14 +119,19 @@ def clean_datacite_form_data(form_data: dict) -> dict:
     if not form_data.get("publicationYear"):
         form_data["publicationYear"] = str(datetime.now().year)
 
-    form_data["descriptions"] = [d for d in form_data.get("descriptions", []) if d.get("description")]
+    form_data["descriptions"] = [
+        d for d in (form_data.get("descriptions") or [])
+        if isinstance(d, dict) and d.get("description")
+    ]
     for description in form_data["descriptions"]:
         if description.get("descriptionType") not in DESCRIPTION_TYPES:
             description["descriptionType"] = "Other"
 
     if "relatedIdentifiers" in form_data:
         cleaned = []
-        for ri in form_data["relatedIdentifiers"]:
+        for ri in (form_data.get("relatedIdentifiers") or []):
+            if not isinstance(ri, dict):
+                continue
             if not (ri.get("relatedIdentifier") and ri.get("relatedIdentifierType") and ri.get("relationType")):
                 continue
             ri = {k: v for k, v in ri.items() if k not in _RELATED_IDENTIFIER_OPTIONAL_ENUM_FIELDS or v}
@@ -136,8 +141,8 @@ def clean_datacite_form_data(form_data: dict) -> dict:
         else:
             del form_data["relatedIdentifiers"]
 
-    for contributor in form_data.get("contributors", []):
-        if not contributor.get("contributorType"):
+    for contributor in (form_data.get("contributors") or []):
+        if isinstance(contributor, dict) and not contributor.get("contributorType"):
             contributor["contributorType"] = "Researcher"
 
     return form_data

@@ -1051,7 +1051,14 @@ class DataCiteAdmin(admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         super().save_model(request, obj, form, change)
-        obj.rebuild_local_files(request=request)
+        try:
+            obj.rebuild_local_files(request=request)
+        except Exception as e:
+            self.message_user(
+                request,
+                f"DataCite saved, but rebuilding local files failed: {e}",
+                level=messages.WARNING,
+            )
 
     def title_preview(self, obj):
         if obj.title:
@@ -1142,7 +1149,7 @@ class DataCiteAdmin(admin.ModelAdmin):
             datacite_id=datacite_id,
         )
         datacite = self.get_object(request, datacite_id)
-        form_data = datacite.form_data
+        form_data = datacite.form_data or {}
 
         if request.method == 'POST':
             form = DataCiteForm(request.POST, instance=datacite)
@@ -1243,8 +1250,16 @@ class DataCiteAdmin(admin.ModelAdmin):
 
                 if not publish_failed:
                     datacite.save()
-                    datacite.rebuild_local_files(request=request)
-                    self.message_user(request, "DataCite status updated successfully.")
+                    try:
+                        datacite.rebuild_local_files(request=request)
+                    except Exception as e:
+                        self.message_user(
+                            request,
+                            f"DataCite status updated, but rebuilding local files failed: {e}",
+                            level=messages.WARNING,
+                        )
+                    else:
+                        self.message_user(request, "DataCite status updated successfully.")
                     return redirect('admin:curtain_datacite_changelist')
                 else:
                     form.initial['status'] = original_status
@@ -1303,10 +1318,10 @@ class DataCiteAdmin(admin.ModelAdmin):
                 continue
 
             if settings.DATACITE_USERNAME and settings.DATACITE_PASSWORD:
-                form_data = clean_datacite_form_data(dict(datacite.form_data))
-                datacite.form_data = form_data
-                datacite.save(update_fields=["form_data"])
                 try:
+                    form_data = clean_datacite_form_data(dict(datacite.form_data or {}))
+                    datacite.form_data = form_data
+                    datacite.save(update_fields=["form_data"])
                     client = DataCiteRESTClient(
                         username=settings.DATACITE_USERNAME,
                         password=settings.DATACITE_PASSWORD,
@@ -1326,8 +1341,14 @@ class DataCiteAdmin(admin.ModelAdmin):
             if datacite.collection:
                 datacite.collection.curtains.filter(permanent=False).update(permanent=True)
             datacite.save()
-            datacite.rebuild_local_files(request=request, update_doi_api=False)
-            datacite.send_notification()
+            try:
+                datacite.rebuild_local_files(request=request, update_doi_api=False)
+            except Exception as e:
+                error_messages.append(f"DOI {datacite.doi}: Published, but failed to rebuild local files — {e}")
+            try:
+                datacite.send_notification()
+            except Exception as e:
+                error_messages.append(f"DOI {datacite.doi}: Published, but failed to send notification email — {e}")
             success_count += 1
 
         if success_count > 0:
